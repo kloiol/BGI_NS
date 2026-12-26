@@ -17,7 +17,7 @@ DATA        := data
 
 APP_TITLE   := OpenBGI Switch
 APP_AUTHOR  := OpenBGI Switch Contributors
-APP_VERSION := 0.5.0
+APP_VERSION := 0.7.0
 
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
@@ -54,7 +54,7 @@ export VPATH    := $(CURDIR)/$(SOURCES)
 export DEPSDIR  := $(CURDIR)/$(BUILD)
 
 # Explicitly list active host sources so leftover files from earlier versions are ignored
-CFILES   := main.c host_files.c
+CFILES   := main.c host_files.c host_log.c
 
 export LD       := $(CC)
 export OFILES   := $(CFILES:.c=.o)

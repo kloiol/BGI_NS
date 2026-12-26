@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -11,10 +13,9 @@
 
 #include "openbgi.h"
 #include "host_files.h"
+#include "host_log.h"
 
-#define BASE_DIR       "sdmc:/switch/openbgi"
-#define GAMES_DIR      "sdmc:/switch/openbgi/games"
-#define USER_DATA_DIR  "sdmc:/switch/openbgi/data"
+#define FALLBACK_BASE_DIR "sdmc:/switch/openbgi"
 
 typedef struct SwitchHost {
     HostFilesCtx files;
@@ -26,6 +27,14 @@ typedef struct SwitchHost {
     int pic_h;
     int pic_bpp;
 } SwitchHost;
+
+static const char *applet_type_name(AppletType at) {
+    switch (at) {
+        case AppletType_Application:       return "Application (Full RAM)";
+        case AppletType_SystemApplication: return "SystemApplication (Full RAM)";
+        default:                           return "Applet/Other (Limited RAM - use Title Override!)";
+    }
+}
 
 static uint32_t host_ticks_ms(void *user) {
     (void)user;
@@ -61,7 +70,7 @@ static void host_local_time(void *user, OpenBGI_DateTime_t *out) {
 
 static int host_cpu_count(void *user) {
     (void)user;
-    return 3; /* Switch grants 3 Cortex-A57 cores to homebrew */
+    return 3;
 }
 
 static void sdl_audio_callback(void *userdata, Uint8 *stream, int len) {
@@ -83,6 +92,7 @@ static void open_first_pad(SwitchHost *host) {
             if (gc) {
                 host->pad = gc;
                 host->pad_id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
+                host_log_printf("Opened game controller index=%d id=%d", i, (int)host->pad_id);
                 return;
             }
         }
@@ -90,12 +100,11 @@ static void open_first_pad(SwitchHost *host) {
 }
 
 static void update_pad_state(SwitchHost *host) {
-    if (!host->pad) return;
+    if (!host->pad || !host->engine) return;
     OpenBGI_PadState_t st;
     memset(&st, 0, sizeof(st));
     st.size = (uint32_t)sizeof(st);
 
-    /* With SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS="1", A=East, B=South, X=North, Y=West */
     if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_B)) st.buttons |= OPENBGI_PAD_SOUTH;
     if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_A)) st.buttons |= OPENBGI_PAD_EAST;
     if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_Y)) st.buttons |= OPENBGI_PAD_WEST;
@@ -123,9 +132,9 @@ static void update_pad_state(SwitchHost *host) {
     host->pad_state = st;
     OpenBGI_Pad(host->engine, 0, &host->pad_state);
 
-    /* Emergency clean exit combo: L + R + Plus */
     if ((st.buttons & (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_START)) ==
         (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_START)) {
+        host_log_printf("Exit combo (L+R+Plus) pressed; closing engine");
         OpenBGI_Close(host->engine);
     }
 }
@@ -133,8 +142,14 @@ static void update_pad_state(SwitchHost *host) {
 static int answer_request(const OpenBGI_Request_t *q) {
     if (!q) return 0;
     if (q->kind == OPENBGI_ASK_MESSAGE) {
+        host_log_printf("OpenBGI Request MESSAGE id=%u flags=0x%x caption='%s' text='%s'",
+                        (unsigned)q->id,
+                        (unsigned)q->u.message.flags,
+                        q->u.message.caption ? q->u.message.caption : "",
+                        q->u.message.text ? q->u.message.text : "");
         return OPENBGI_IDOK;
     }
+    host_log_printf("OpenBGI Request id=%u kind=%d -> answering 0", (unsigned)q->id, q->kind);
     return 0;
 }
 
@@ -144,15 +159,46 @@ static int clampi(int v, int lo, int hi) {
     return v;
 }
 
-int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+static void log_dir_contents(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) {
+        host_log_printf("Directory '%s' does not exist or cannot be opened", dir);
+        return;
+    }
+    host_log_printf("Listing '%s':", dir);
+    struct dirent *ent;
+    int count = 0;
+    while ((ent = readdir(d)) != NULL && count < 32) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        host_log_printf("  - %s", ent->d_name);
+        count++;
+    }
+    if (count == 0) {
+        host_log_printf("  (empty)");
+    }
+    closedir(d);
+}
 
+int main(int argc, char **argv) {
+    char nro_dir[512];
+    host_log_resolve_nro_dir((argc > 0 && argv) ? argv[0] : NULL,
+                             FALLBACK_BASE_DIR, nro_dir, sizeof(nro_dir));
+    host_log_init(nro_dir);
+    host_log_printf("argv[0] = '%s'", (argc > 0 && argv && argv[0]) ? argv[0] : "(null)");
+    host_log_printf("Resolved NRO dir = '%s'", nro_dir);
+
+    AppletType at = appletGetAppletType();
+    host_log_printf("AppletType = %d (%s)", (int)at, applet_type_name(at));
+
+    host_log_printf("Step 1: SDL_Init...");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
+        host_log_printf("ERROR: SDL_Init failed: %s", SDL_GetError());
+        host_log_shutdown("sdl_init_failed");
         return 1;
     }
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "1");
 
+    host_log_printf("Step 2: SDL_CreateWindow & SDL_CreateRenderer...");
     SDL_Window *win = SDL_CreateWindow(
         "OpenBGI Switch",
         SDL_WINDOWPOS_CENTERED,
@@ -161,25 +207,50 @@ int main(int argc, char **argv) {
         720,
         SDL_WINDOW_FULLSCREEN_DESKTOP);
     if (!win) {
+        host_log_printf("ERROR: SDL_CreateWindow failed: %s", SDL_GetError());
         SDL_Quit();
+        host_log_shutdown("sdl_window_failed");
         return 1;
     }
 
     SDL_Renderer *ren = SDL_CreateRenderer(
         win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!ren) {
+        host_log_printf("ERROR: SDL_CreateRenderer failed: %s", SDL_GetError());
         SDL_DestroyWindow(win);
         SDL_Quit();
+        host_log_shutdown("sdl_renderer_failed");
         return 1;
     }
 
+    /* Search <nro_dir>/games first, then sdmc:/switch/openbgi/games */
+    char games_dir[640];
+    char data_dir[640];
     char game_path[1024];
-    int found_game = host_files_find_first_game(GAMES_DIR, game_path, sizeof(game_path));
+    snprintf(games_dir, sizeof(games_dir), "%s/games", nro_dir);
+    snprintf(data_dir, sizeof(data_dir), "%s/data", nro_dir);
 
-    SwitchHost host;
-    memset(&host, 0, sizeof(host));
-    host.pad_id = -1;
-    host_files_init(&host.files, BASE_DIR, USER_DATA_DIR, found_game ? game_path : GAMES_DIR);
+    host_log_printf("Step 3: Scanning for games...");
+    log_dir_contents(games_dir);
+    int found_game = host_files_find_first_game(games_dir, game_path, sizeof(game_path));
+    if (!found_game && strcmp(nro_dir, FALLBACK_BASE_DIR) != 0) {
+        snprintf(games_dir, sizeof(games_dir), "%s/games", FALLBACK_BASE_DIR);
+        log_dir_contents(games_dir);
+        found_game = host_files_find_first_game(games_dir, game_path, sizeof(game_path));
+    }
+    host_log_printf("found_game=%d game_path='%s'", found_game, found_game ? game_path : "(none)");
+
+    SwitchHost *host = (SwitchHost *)calloc(1, sizeof(*host));
+    if (!host) {
+        host_log_printf("ERROR: Out of memory allocating SwitchHost");
+        SDL_DestroyRenderer(ren);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        host_log_shutdown("oom_host");
+        return 1;
+    }
+    host->pad_id = -1;
+    host_files_init(&host->files, nro_dir, data_dir, found_game ? game_path : games_dir);
 
     OpenBGI_Files_t files_tbl;
     host_files_fill_table(&files_tbl);
@@ -193,35 +264,33 @@ int main(int argc, char **argv) {
     memset(&bgi_host, 0, sizeof(bgi_host));
     bgi_host.size = (uint32_t)sizeof(bgi_host);
     bgi_host.api = OPENBGI_API_VERSION;
-    bgi_host.user = &host.files;
+    bgi_host.user = &host->files;
     bgi_host.ticksMs = host_ticks_ms;
     bgi_host.perfNs = host_perf_ns;
     bgi_host.localTime = host_local_time;
-    bgi_host.caps = 0; /* Let OpenBGI draw in-frame pointer, dialogs, and OSK */
+    bgi_host.caps = 0;
     bgi_host.files = &files_tbl;
     bgi_host.machine = &machine_tbl;
 
-    host.engine = OpenBGI_New(&bgi_host);
-    if (!host.engine) {
+    host_log_printf("Step 4: OpenBGI_New (header API=0x%08x, lib API=0x%08x)...",
+                    (unsigned)OPENBGI_API_VERSION, (unsigned)OpenBGI_ApiVersion());
+    host->engine = OpenBGI_New(&bgi_host);
+    if (!host->engine) {
+        host_log_printf("ERROR: OpenBGI_New returned NULL");
+        free(host);
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
         SDL_Quit();
+        host_log_shutdown("openbgi_new_failed");
         return 1;
     }
 
-    /* Nintendo convention: East (A) = confirm, South (B) = cancel */
-    OpenBGI_InputSettings(
-        host.engine,
+    int set_ok = OpenBGI_InputSettings(
+        host->engine,
         "{\"defaults\":{\"pad\":{\"east\":\"confirm\",\"south\":\"cancel\"}}}");
+    host_log_printf("OpenBGI_InputSettings returned %d", set_ok);
 
-    open_first_pad(&host);
-
-    char cmd_line[1200];
-    if (found_game) {
-        snprintf(cmd_line, sizeof(cmd_line), "\"%s\"", game_path);
-    } else {
-        cmd_line[0] = '\0';
-    }
+    open_first_pad(host);
 
     SDL_AudioSpec want;
     SDL_zero(want);
@@ -230,112 +299,163 @@ int main(int argc, char **argv) {
     want.channels = 2;
     want.samples = 1024;
     want.callback = sdl_audio_callback;
-    want.userdata = &host;
+    want.userdata = host;
     SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    host_log_printf("SDL_OpenAudioDevice -> id=%u (err='%s')",
+                    (unsigned)audio_dev, audio_dev == 0 ? SDL_GetError() : "ok");
 
     SDL_Texture *fb_tex = NULL;
-    OpenBGI_Frame_t frame;
-    memset(&frame, 0, sizeof(frame));
-    frame.size = (uint32_t)sizeof(frame);
+    OpenBGI_Frame_t *frame = (OpenBGI_Frame_t *)calloc(1, sizeof(*frame));
+    OpenBGI_Request_t *req = (OpenBGI_Request_t *)calloc(1, sizeof(*req));
+    if (!frame || !req) {
+        host_log_printf("ERROR: Out of memory allocating frame/request structs");
+        free(frame);
+        free(req);
+        if (audio_dev != 0) SDL_CloseAudioDevice(audio_dev);
+        OpenBGI_Delete(host->engine);
+        free(host);
+        SDL_DestroyRenderer(ren);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        host_log_shutdown("oom_structs");
+        return 1;
+    }
+    frame->size = (uint32_t)sizeof(*frame);
+    req->size = (uint32_t)sizeof(*req);
 
-    OpenBGI_Request_t req;
-    memset(&req, 0, sizeof(req));
-    req.size = (uint32_t)sizeof(req);
+    bool started = false;
+    if (!found_game) {
+        host_log_printf("No game found in '%s' - exiting cleanly. Put a BGI game folder/.zip/.iso there.", games_dir);
+    } else {
+        char cmd_line[1200];
+        snprintf(cmd_line, sizeof(cmd_line), "\"%s\"", game_path);
+        host_log_printf("Step 5: OpenBGI_Start(%s)...", cmd_line);
+        int start_rc = OpenBGI_Start(host->engine, cmd_line);
+        host_log_printf("OpenBGI_Start returned %d (OPENBGI_RUNNING=%d)", start_rc, OPENBGI_RUNNING);
+        started = true;
 
-    if (found_game && OpenBGI_Start(host.engine, cmd_line) == OPENBGI_RUNNING) {
-        if (audio_dev != 0) {
-            SDL_PauseAudioDevice(audio_dev, 0);
-            OpenBGI_SetAudioLead(host.engine, 80);
-        }
-
-        bool running = true;
-        while (appletMainLoop() && running) {
-            while (OpenBGI_NextRequest(host.engine, &req)) {
-                OpenBGI_Answer(host.engine, req.id, answer_request(&req));
+        if (start_rc == OPENBGI_RUNNING) {
+            if (audio_dev != 0) {
+                SDL_PauseAudioDevice(audio_dev, 0);
+                OpenBGI_SetAudioLead(host->engine, 80);
             }
 
-            if (OpenBGI_RunFrame(host.engine, &frame) != OPENBGI_RUNNING) {
-                break;
-            }
-
-            if (frame.pixels && frame.width > 0 && frame.height > 0) {
-                if (!fb_tex || frame.width != host.pic_w ||
-                    frame.height != host.pic_h || frame.bpp != host.pic_bpp) {
-                    if (fb_tex) SDL_DestroyTexture(fb_tex);
-                    Uint32 fmt = (frame.bpp == 16) ? SDL_PIXELFORMAT_RGB555
-                                                   : SDL_PIXELFORMAT_ARGB8888;
-                    fb_tex = SDL_CreateTexture(
-                        ren, fmt, SDL_TEXTUREACCESS_STREAMING, frame.width, frame.height);
-                    SDL_RenderSetLogicalSize(ren, frame.width, frame.height);
-                    host.pic_w = frame.width;
-                    host.pic_h = frame.height;
-                    host.pic_bpp = frame.bpp;
+            bool running = true;
+            uint64_t frame_num = 0;
+            while (appletMainLoop() && running) {
+                while (OpenBGI_NextRequest(host->engine, req)) {
+                    OpenBGI_Answer(host->engine, req->id, answer_request(req));
                 }
-                if (fb_tex && frame.changes != 0) {
-                    SDL_UpdateTexture(fb_tex, NULL, frame.pixels, frame.pitch);
-                }
-            }
 
-            SDL_Event ev;
-            while (SDL_PollEvent(&ev)) {
-                if (ev.type == SDL_QUIT) {
-                    OpenBGI_Close(host.engine);
-                    running = false;
-                } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
-                    open_first_pad(&host);
-                } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
-                    if (host.pad && ev.cdevice.which == host.pad_id) {
-                        SDL_GameControllerClose(host.pad);
-                        host.pad = NULL;
-                        host.pad_id = -1;
-                        OpenBGI_Pad(host.engine, 0, NULL);
-                        open_first_pad(&host);
+                int rf = OpenBGI_RunFrame(host->engine, frame);
+                if (frame_num < 5 || rf != OPENBGI_RUNNING) {
+                    host_log_printf(
+                        "Frame %llu: rc=%d pixels=%p %dx%d bpp=%d pitch=%d changes=%d expose=%d presented=%d idleMs=%d",
+                        (unsigned long long)frame_num, rf, (const void *)frame->pixels,
+                        frame->width, frame->height, frame->bpp, frame->pitch,
+                        frame->changes, frame->expose, frame->presented, frame->idleMs);
+                }
+                frame_num++;
+                if (rf != OPENBGI_RUNNING) {
+                    break;
+                }
+
+                if (frame->pixels && frame->width > 0 && frame->height > 0) {
+                    if (!fb_tex || frame->width != host->pic_w ||
+                        frame->height != host->pic_h || frame->bpp != host->pic_bpp) {
+                        if (fb_tex) SDL_DestroyTexture(fb_tex);
+                        Uint32 fmt = (frame->bpp == 16) ? SDL_PIXELFORMAT_RGB555
+                                                        : SDL_PIXELFORMAT_ARGB8888;
+                        fb_tex = SDL_CreateTexture(
+                            ren, fmt, SDL_TEXTUREACCESS_STREAMING, frame->width, frame->height);
+                        if (!fb_tex) {
+                            host_log_printf("ERROR: SDL_CreateTexture(%dx%d) failed: %s",
+                                            frame->width, frame->height, SDL_GetError());
+                        } else {
+                            host_log_printf("Created framebuffer texture %dx%d bpp=%d",
+                                            frame->width, frame->height, frame->bpp);
+                        }
+                        SDL_RenderSetLogicalSize(ren, frame->width, frame->height);
+                        host->pic_w = frame->width;
+                        host->pic_h = frame->height;
+                        host->pic_bpp = frame->bpp;
                     }
-                } else if ((ev.type == SDL_FINGERDOWN ||
-                            ev.type == SDL_FINGERMOTION ||
-                            ev.type == SDL_FINGERUP) &&
-                           host.pic_w > 0 && host.pic_h > 0) {
-                    int phase = (ev.type == SDL_FINGERDOWN)
-                                    ? OPENBGI_TOUCH_DOWN
-                                    : (ev.type == SDL_FINGERMOTION ? OPENBGI_TOUCH_MOVE
-                                                                   : OPENBGI_TOUCH_UP);
-                    int gx = clampi((int)(ev.tfinger.x * (float)(host.pic_w - 1) + 0.5f),
-                                    0, host.pic_w - 1);
-                    int gy = clampi((int)(ev.tfinger.y * (float)(host.pic_h - 1) + 0.5f),
-                                    0, host.pic_h - 1);
-                    OpenBGI_Touch(host.engine, (int)ev.tfinger.fingerId, phase, gx, gy);
+                    if (fb_tex && frame->changes != 0) {
+                        SDL_UpdateTexture(fb_tex, NULL, frame->pixels, frame->pitch);
+                    }
                 }
-            }
 
-            update_pad_state(&host);
-            OpenBGI_PumpEvents(host.engine);
-            OpenBGI_RunAudio(host.engine);
+                SDL_Event ev;
+                while (SDL_PollEvent(&ev)) {
+                    if (ev.type == SDL_QUIT) {
+                        host_log_printf("SDL_QUIT received");
+                        OpenBGI_Close(host->engine);
+                        running = false;
+                    } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+                        open_first_pad(host);
+                    } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+                        if (host->pad && ev.cdevice.which == host->pad_id) {
+                            SDL_GameControllerClose(host->pad);
+                            host->pad = NULL;
+                            host->pad_id = -1;
+                            OpenBGI_Pad(host->engine, 0, NULL);
+                            open_first_pad(host);
+                        }
+                    } else if ((ev.type == SDL_FINGERDOWN ||
+                                ev.type == SDL_FINGERMOTION ||
+                                ev.type == SDL_FINGERUP) &&
+                               host->pic_w > 0 && host->pic_h > 0) {
+                        int phase = (ev.type == SDL_FINGERDOWN)
+                                        ? OPENBGI_TOUCH_DOWN
+                                        : (ev.type == SDL_FINGERMOTION ? OPENBGI_TOUCH_MOVE
+                                                                       : OPENBGI_TOUCH_UP);
+                        int gx = clampi((int)(ev.tfinger.x * (float)(host->pic_w - 1) + 0.5f),
+                                        0, host->pic_w - 1);
+                        int gy = clampi((int)(ev.tfinger.y * (float)(host->pic_h - 1) + 0.5f),
+                                        0, host->pic_h - 1);
+                        OpenBGI_Touch(host->engine, (int)ev.tfinger.fingerId, phase, gx, gy);
+                    }
+                }
 
-            SDL_RenderClear(ren);
-            if (fb_tex && frame.expose == OPENBGI_EXPOSE_PICTURE) {
-                SDL_RenderCopy(ren, fb_tex, NULL, NULL);
+                update_pad_state(host);
+                OpenBGI_PumpEvents(host->engine);
+                OpenBGI_RunAudio(host->engine);
+
+                SDL_RenderClear(ren);
+                if (fb_tex && frame->expose == OPENBGI_EXPOSE_PICTURE) {
+                    SDL_RenderCopy(ren, fb_tex, NULL, NULL);
+                }
+                SDL_RenderPresent(ren);
             }
-            SDL_RenderPresent(ren);
         }
     }
 
-    OpenBGI_Stop(host.engine);
-    while (OpenBGI_NextRequest(host.engine, &req)) {
-        OpenBGI_Answer(host.engine, req.id, answer_request(&req));
-    }
-
+    host_log_printf("Step 6: Teardown...");
     if (audio_dev != 0) {
+        SDL_PauseAudioDevice(audio_dev, 1);
         SDL_CloseAudioDevice(audio_dev);
+        audio_dev = 0;
     }
-    if (host.pad) {
-        SDL_GameControllerClose(host.pad);
+    if (started) {
+        int exit_code = OpenBGI_Stop(host->engine);
+        host_log_printf("OpenBGI_Stop returned %d", exit_code);
+        while (OpenBGI_NextRequest(host->engine, req)) {
+            OpenBGI_Answer(host->engine, req->id, answer_request(req));
+        }
     }
-    OpenBGI_Delete(host.engine);
+    if (host->pad) {
+        SDL_GameControllerClose(host->pad);
+    }
+    OpenBGI_Delete(host->engine);
+    free(frame);
+    free(req);
+    free(host);
     if (fb_tex) {
         SDL_DestroyTexture(fb_tex);
     }
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
+    host_log_shutdown("clean_exit");
     return 0;
 }
