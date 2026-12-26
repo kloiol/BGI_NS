@@ -260,6 +260,10 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
     }
 
     SDL_RenderSetLogicalSize(ren, MENU_W, MENU_H);
+    {
+        SDL_Event drain;
+        while (SDL_PollEvent(&drain)) {}
+    }
 
     HostGameEntry *games = (HostGameEntry *)calloc(MAX_GAMES, sizeof(HostGameEntry));
     if (!games) {
