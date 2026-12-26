@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dirent.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,10 +14,28 @@
 
 #include "openbgi.h"
 #include "host_files.h"
+#include "host_font.h"
 #include "host_log.h"
 #include "host_menu.h"
+#include "host_settings.h"
 
 #define FALLBACK_BASE_DIR "sdmc:/switch/openbgi"
+#define SCREEN_W 1280
+#define SCREEN_H 720
+#define BLUR_W 160
+#define BLUR_H 90
+#define PERF_HISTORY 120
+
+typedef struct PerfTracker {
+    float ft_ms[PERF_HISTORY];
+    float fps_hist[PERF_HISTORY];
+    int head;
+    int count;
+    int64_t last_ns;
+    float cur_fps;
+    float cur_ft_ms;
+    float max_ft_ms;
+} PerfTracker;
 
 typedef struct SwitchHost {
     HostFilesCtx files;
@@ -27,6 +46,9 @@ typedef struct SwitchHost {
     int pic_w;
     int pic_h;
     int pic_bpp;
+    uint64_t last_cursor_activity_ms;
+    int cursor_hidden;
+    int open_settings_req;
 } SwitchHost;
 
 static const char *applet_type_name(AppletType at) {
@@ -103,7 +125,7 @@ static void open_first_pad(SDL_GameController **pad_io, SDL_JoystickID *pad_id_i
     }
 }
 
-static void update_pad_state(SwitchHost *host) {
+static void update_pad_state(SwitchHost *host, uint64_t now_ms) {
     if (!host->pad || !host->engine) return;
     OpenBGI_PadState_t st;
     memset(&st, 0, sizeof(st));
@@ -133,9 +155,22 @@ static void update_pad_state(SwitchHost *host) {
     st.rightX = SDL_GameControllerGetAxis(host->pad, SDL_CONTROLLER_AXIS_RIGHTX);
     st.rightY = SDL_GameControllerGetAxis(host->pad, SDL_CONTROLLER_AXIS_RIGHTY);
 
+    /* Track stick or D-pad cursor activity for configurable auto-hide */
+    if (st.dpad != 0 || abs(st.leftX) > 6000 || abs(st.leftY) > 6000) {
+        host->last_cursor_activity_ms = now_ms;
+        host->cursor_hidden = 0;
+    }
+
     host->pad_state = st;
     OpenBGI_Pad(host->engine, 0, &host->pad_state);
 
+    /* L + R + Minus opens in-game Settings overlay */
+    if ((st.buttons & (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_SELECT)) ==
+        (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_SELECT)) {
+        host->open_settings_req = 1;
+    }
+
+    /* L + R + Plus returns cleanly to launcher menu */
     if ((st.buttons & (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_START)) ==
         (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_START)) {
         host_log_printf("Exit combo (L+R+Plus) pressed; returning to menu");
@@ -163,11 +198,6 @@ static int clampi(int v, int lo, int hi) {
     return v;
 }
 
-/*
- * Runs a single selected visual novel session in OpenBGI.
- * Returns 1 if the game ran and exited normally, or 0 if it failed to start
- * (with an explanatory message written to err_out).
- */
 static void read_extra_flags(const char *game_path, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
@@ -186,6 +216,122 @@ static void read_extra_flags(const char *game_path, char *out, size_t cap) {
     fclose(fp);
 }
 
+static void perf_record(PerfTracker *pt) {
+    int64_t now_ns = 0;
+    if (!host_perf_ns(NULL, &now_ns)) return;
+    if (pt->last_ns == 0) {
+        pt->last_ns = now_ns;
+        return;
+    }
+    float dt_ms = (float)(now_ns - pt->last_ns) / 1000000.0f;
+    pt->last_ns = now_ns;
+    if (dt_ms < 0.1f) dt_ms = 0.1f;
+    if (dt_ms > 250.0f) dt_ms = 250.0f;
+    float fps = 1000.0f / dt_ms;
+    if (fps > 120.0f) fps = 120.0f;
+
+    pt->ft_ms[pt->head] = dt_ms;
+    pt->fps_hist[pt->head] = fps;
+    pt->head = (pt->head + 1) % PERF_HISTORY;
+    if (pt->count < PERF_HISTORY) pt->count++;
+
+    /* Smooth readout over recent 15 frames */
+    int n = pt->count < 15 ? pt->count : 15;
+    float sum_ft = 0.0f;
+    float max_ft = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        int idx = (pt->head - 1 - i + PERF_HISTORY) % PERF_HISTORY;
+        float v = pt->ft_ms[idx];
+        sum_ft += v;
+        if (v > max_ft) max_ft = v;
+    }
+    pt->cur_ft_ms = sum_ft / (float)n;
+    pt->cur_fps = (pt->cur_ft_ms > 0.01f) ? (1000.0f / pt->cur_ft_ms) : 0.0f;
+    pt->max_ft_ms = max_ft;
+}
+
+static void perf_draw_overlay(SDL_Renderer *ren, const PerfTracker *pt) {
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_Rect box = { 16, 16, 356, 198 };
+    host_ui_fill_rect(ren, box, 12, 16, 24, 210);
+    host_ui_outline_rect(ren, box, 2, 56, 189, 248, 220);
+
+    char hdr[80];
+    snprintf(hdr, sizeof(hdr), "FPS:%4.1f  FT:%4.1fms (MAX %4.1f)",
+             pt->cur_fps, pt->cur_ft_ms, pt->max_ft_ms);
+    host_ui_draw_text(ren, box.x + 12, box.y + 10, 1, 241, 245, 249, hdr, 0);
+
+    /* Graph 1: Frametime (0 .. 50 ms) */
+    SDL_Rect g1 = { box.x + 12, box.y + 34, 332, 66 };
+    host_ui_fill_rect(ren, g1, 20, 26, 38, 220);
+    host_ui_outline_rect(ren, g1, 1, 51, 65, 85, 255);
+    /* 16.6ms target line */
+    int y16 = g1.y + g1.h - (int)((16.67f / 50.0f) * (float)g1.h);
+    SDL_SetRenderDrawColor(ren, 74, 222, 128, 120);
+    SDL_RenderDrawLine(ren, g1.x + 1, y16, g1.x + g1.w - 2, y16);
+    host_ui_draw_text(ren, g1.x + 4, g1.y + 3, 1, 148, 163, 184, "FRAMETIME (0-50ms)", 0);
+
+    /* Graph 2: Frame Rate (0 .. 65 FPS) */
+    SDL_Rect g2 = { box.x + 12, box.y + 114, 332, 66 };
+    host_ui_fill_rect(ren, g2, 20, 26, 38, 220);
+    host_ui_outline_rect(ren, g2, 1, 51, 65, 85, 255);
+    int y60 = g2.y + g2.h - (int)((60.0f / 65.0f) * (float)g2.h);
+    SDL_SetRenderDrawColor(ren, 56, 189, 248, 120);
+    SDL_RenderDrawLine(ren, g2.x + 1, y60, g2.x + g2.w - 2, y60);
+    host_ui_draw_text(ren, g2.x + 4, g2.y + 3, 1, 148, 163, 184, "FRAMERATE (0-65 FPS)", 0);
+
+    int n = pt->count;
+    for (int i = 0; i < n; ++i) {
+        int idx = (pt->head - n + i + PERF_HISTORY) % PERF_HISTORY;
+        int bx = g1.x + 2 + (i * (g1.w - 4)) / PERF_HISTORY;
+        int bw = 2;
+
+        float ft = pt->ft_ms[idx];
+        int h1 = clampi((int)((ft / 50.0f) * (float)(g1.h - 4)), 1, g1.h - 4);
+        uint8_t r = 74, g = 222, b = 128;
+        if (ft > 34.0f)      { r = 248; g = 113; b = 113; }
+        else if (ft > 19.0f) { r = 251; g = 191; b = 36;  }
+        SDL_Rect bar1 = { bx, g1.y + g1.h - 2 - h1, bw, h1 };
+        host_ui_fill_rect(ren, bar1, r, g, b, 235);
+
+        float fps = pt->fps_hist[idx];
+        int h2 = clampi((int)((fps / 65.0f) * (float)(g2.h - 4)), 1, g2.h - 4);
+        SDL_Rect bar2 = { bx, g2.y + g2.h - 2 - h2, bw, h2 };
+        host_ui_fill_rect(ren, bar2, 56, 189, 248, 235);
+    }
+
+    host_ui_draw_text(ren, box.x + 12, box.y + 185, 1, 148, 163, 184,
+                      "L+R+MINUS: SETTINGS   L+R+PLUS: MENU", 0);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+}
+
+static void downsample_frame_to_blur_src(const OpenBGI_Frame_t *frame, uint32_t *out_argb) {
+    if (!frame || !frame->pixels || frame->width <= 0 || frame->height <= 0 || !out_argb) return;
+    const uint8_t *base = (const uint8_t *)frame->pixels;
+    for (int y = 0; y < BLUR_H; ++y) {
+        int sy = (y * frame->height) / BLUR_H;
+        const uint8_t *srow = base + (size_t)sy * (size_t)frame->pitch;
+        uint32_t *drow = out_argb + (size_t)y * (size_t)BLUR_W;
+        if (frame->bpp == 16) {
+            const uint16_t *s16 = (const uint16_t *)srow;
+            for (int x = 0; x < BLUR_W; ++x) {
+                int sx = (x * frame->width) / BLUR_W;
+                uint16_t p = s16[sx];
+                uint32_t r = ((p >> 10) & 31u) * 255u / 31u;
+                uint32_t g = ((p >> 5) & 31u) * 255u / 31u;
+                uint32_t b = (p & 31u) * 255u / 31u;
+                drow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        } else {
+            const uint32_t *s32 = (const uint32_t *)srow;
+            for (int x = 0; x < BLUR_W; ++x) {
+                int sx = (x * frame->width) / BLUR_W;
+                drow[x] = 0xFF000000u | (s32[sx] & 0x00FFFFFFu);
+            }
+        }
+    }
+}
+
 static int run_game_session(SDL_Renderer *ren,
                             SDL_GameController **pad_io,
                             SDL_JoystickID *pad_id_io,
@@ -193,24 +339,32 @@ static int run_game_session(SDL_Renderer *ren,
                             const char *data_dir,
                             const char *game_path,
                             const char *engine_profile,
+                            HostSettings *settings,
                             char *err_out,
                             size_t err_out_size) {
     if (err_out && err_out_size > 0) err_out[0] = '\0';
 
+    SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
+
     SwitchHost *host = (SwitchHost *)calloc(1, sizeof(*host));
     OpenBGI_Frame_t *frame = (OpenBGI_Frame_t *)calloc(1, sizeof(*frame));
     OpenBGI_Request_t *req = (OpenBGI_Request_t *)calloc(1, sizeof(*req));
-    if (!host || !frame || !req) {
+    uint32_t *blur_src = (uint32_t *)calloc((size_t)BLUR_W * (size_t)BLUR_H, sizeof(uint32_t));
+    uint32_t *blur_tmp = (uint32_t *)calloc((size_t)BLUR_W * (size_t)BLUR_H, sizeof(uint32_t));
+    uint32_t *blur_dst = (uint32_t *)calloc((size_t)BLUR_W * (size_t)BLUR_H, sizeof(uint32_t));
+    PerfTracker *perf = (PerfTracker *)calloc(1, sizeof(*perf));
+
+    if (!host || !frame || !req || !blur_src || !blur_tmp || !blur_dst || !perf) {
         snprintf(err_out, err_out_size, "OUT OF MEMORY STARTING ENGINE.");
         host_log_printf("ERROR: Out of memory allocating session structs");
-        free(host);
-        free(frame);
-        free(req);
+        free(host); free(frame); free(req);
+        free(blur_src); free(blur_tmp); free(blur_dst); free(perf);
         return 0;
     }
 
     host->pad = pad_io ? *pad_io : NULL;
     host->pad_id = pad_id_io ? *pad_id_io : -1;
+    host->last_cursor_activity_ms = SDL_GetTicks64();
     host_files_init(&host->files, nro_dir, data_dir, game_path);
 
     OpenBGI_Files_t files_tbl;
@@ -239,9 +393,8 @@ static int run_game_session(SDL_Renderer *ren,
     if (!host->engine) {
         snprintf(err_out, err_out_size, "OPENBGI_NEW FAILED (SEE OPENBGI_CRASHLOG.TXT).");
         host_log_printf("ERROR: OpenBGI_New returned NULL");
-        free(frame);
-        free(req);
-        free(host);
+        free(host); free(frame); free(req);
+        free(blur_src); free(blur_tmp); free(blur_dst); free(perf);
         return 0;
     }
 
@@ -288,6 +441,14 @@ static int run_game_session(SDL_Renderer *ren,
     host_log_printf("OpenBGI_Start returned %d (OPENBGI_RUNNING=%d)", start_rc, OPENBGI_RUNNING);
 
     SDL_Texture *fb_tex = NULL;
+    SDL_Texture *blur_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+                                              SDL_TEXTUREACCESS_STREAMING, BLUR_W, BLUR_H);
+    if (blur_tex) SDL_SetTextureScaleMode(blur_tex, SDL_ScaleModeLinear);
+
+    SDL_Rect game_dst = { 0, 0, SCREEN_W, SCREEN_H };
+    int has_sidebars = 0;
+    int blur_has_data = 0;
+    int blur_force_refresh = 1;
     int ok = 1;
 
     if (start_rc != OPENBGI_RUNNING) {
@@ -328,23 +489,43 @@ static int run_game_session(SDL_Renderer *ren,
                                                     : SDL_PIXELFORMAT_ARGB8888;
                     fb_tex = SDL_CreateTexture(
                         ren, fmt, SDL_TEXTUREACCESS_STREAMING, frame->width, frame->height);
-                    if (!fb_tex) {
-                        host_log_printf("ERROR: SDL_CreateTexture(%dx%d) failed: %s",
-                                        frame->width, frame->height, SDL_GetError());
-                    } else {
+                    if (fb_tex) {
+                        SDL_SetTextureScaleMode(fb_tex, SDL_ScaleModeLinear);
                         host_log_printf("Created framebuffer texture %dx%d bpp=%d",
                                         frame->width, frame->height, frame->bpp);
                     }
-                    SDL_RenderSetLogicalSize(ren, frame->width, frame->height);
+                    float sx = (float)SCREEN_W / (float)frame->width;
+                    float sy = (float)SCREEN_H / (float)frame->height;
+                    float sc = (sx < sy) ? sx : sy;
+                    int dw = (int)((float)frame->width * sc + 0.5f);
+                    int dh = (int)((float)frame->height * sc + 0.5f);
+                    game_dst.w = dw;
+                    game_dst.h = dh;
+                    game_dst.x = (SCREEN_W - dw) / 2;
+                    game_dst.y = (SCREEN_H - dh) / 2;
+                    has_sidebars = (game_dst.x > 4) ? 1 : 0;
+                    host_log_printf("Viewport game_dst=(%d,%d %dx%d) has_sidebars=%d",
+                                    game_dst.x, game_dst.y, game_dst.w, game_dst.h, has_sidebars);
                     host->pic_w = frame->width;
                     host->pic_h = frame->height;
                     host->pic_bpp = frame->bpp;
+                    blur_force_refresh = 1;
                 }
                 if (fb_tex && frame->changes != 0) {
                     SDL_UpdateTexture(fb_tex, NULL, frame->pixels, frame->pitch);
                 }
+                if (has_sidebars && settings->sidebar_mode == SIDEBAR_MODE_BLUR &&
+                    blur_tex && (frame->changes != 0 || blur_force_refresh)) {
+                    downsample_frame_to_blur_src(frame, blur_src);
+                    float sigma = (float)settings->blur_strength * 0.65f;
+                    host_gaussian_blur_argb(blur_src, blur_dst, blur_tmp, BLUR_W, BLUR_H, sigma);
+                    SDL_UpdateTexture(blur_tex, NULL, blur_dst, BLUR_W * (int)sizeof(uint32_t));
+                    blur_has_data = 1;
+                    blur_force_refresh = 0;
+                }
             }
 
+            uint64_t now_ms = SDL_GetTicks64();
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
                 if (ev.type == SDL_QUIT) {
@@ -364,27 +545,72 @@ static int run_game_session(SDL_Renderer *ren,
                 } else if ((ev.type == SDL_FINGERDOWN ||
                             ev.type == SDL_FINGERMOTION ||
                             ev.type == SDL_FINGERUP) &&
-                           host->pic_w > 0 && host->pic_h > 0) {
+                           host->pic_w > 0 && host->pic_h > 0 &&
+                           game_dst.w > 0 && game_dst.h > 0) {
+                    host->last_cursor_activity_ms = now_ms;
+                    host->cursor_hidden = 0;
                     int phase = (ev.type == SDL_FINGERDOWN)
                                     ? OPENBGI_TOUCH_DOWN
                                     : (ev.type == SDL_FINGERMOTION ? OPENBGI_TOUCH_MOVE
                                                                    : OPENBGI_TOUCH_UP);
-                    int gx = clampi((int)(ev.tfinger.x * (float)(host->pic_w - 1) + 0.5f),
+                    float sx = ev.tfinger.x * (float)SCREEN_W;
+                    float sy = ev.tfinger.y * (float)SCREEN_H;
+                    int gx = clampi((int)(((sx - (float)game_dst.x) / (float)game_dst.w) *
+                                          (float)(host->pic_w - 1) + 0.5f),
                                     0, host->pic_w - 1);
-                    int gy = clampi((int)(ev.tfinger.y * (float)(host->pic_h - 1) + 0.5f),
+                    int gy = clampi((int)(((sy - (float)game_dst.y) / (float)game_dst.h) *
+                                          (float)(host->pic_h - 1) + 0.5f),
                                     0, host->pic_h - 1);
                     OpenBGI_Touch(host->engine, (int)ev.tfinger.fingerId, phase, gx, gy);
                 }
             }
 
-            update_pad_state(host);
+            update_pad_state(host, now_ms);
+
+            /* Open live in-game settings overlay if L+R+Minus was pressed */
+            if (host->open_settings_req) {
+                host->open_settings_req = 0;
+                if (audio_dev != 0) SDL_PauseAudioDevice(audio_dev, 1);
+                host_settings_run_ui(ren, &host->pad, &host->pad_id, settings, nro_dir);
+                SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
+                blur_force_refresh = 1;
+                perf->last_ns = 0;
+                if (audio_dev != 0) SDL_PauseAudioDevice(audio_dev, 0);
+            }
+
+            /* Configurable fast cursor auto-hide */
+            if (!host->cursor_hidden &&
+                (now_ms - host->last_cursor_activity_ms) >= (uint64_t)settings->cursor_hide_ms) {
+                OpenBGI_PointerPlace(host->engine, -100, -100);
+                host->cursor_hidden = 1;
+            }
+
             OpenBGI_PumpEvents(host->engine);
             OpenBGI_RunAudio(host->engine);
 
-            SDL_RenderClear(ren);
-            if (fb_tex && frame->expose == OPENBGI_EXPOSE_PICTURE) {
-                SDL_RenderCopy(ren, fb_tex, NULL, NULL);
+            /* Render 4:3 sidebars (custom color or Gaussian blur) + crisp game frame */
+            if (has_sidebars && settings->sidebar_mode == SIDEBAR_MODE_COLOR) {
+                SDL_SetRenderDrawColor(ren, settings->sidebar_r, settings->sidebar_g, settings->sidebar_b, 255);
+            } else {
+                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
             }
+            SDL_RenderClear(ren);
+
+            if (has_sidebars && settings->sidebar_mode == SIDEBAR_MODE_BLUR &&
+                blur_tex && blur_has_data && frame->expose == OPENBGI_EXPOSE_PICTURE) {
+                SDL_Rect full = { 0, 0, SCREEN_W, SCREEN_H };
+                SDL_RenderCopy(ren, blur_tex, NULL, &full);
+            }
+
+            if (fb_tex && frame->expose == OPENBGI_EXPOSE_PICTURE) {
+                SDL_RenderCopy(ren, fb_tex, NULL, &game_dst);
+            }
+
+            perf_record(perf);
+            if (settings->show_perf_overlay) {
+                perf_draw_overlay(ren, perf);
+            }
+
             SDL_RenderPresent(ren);
         }
     }
@@ -407,9 +633,9 @@ static int run_game_session(SDL_Renderer *ren,
 
     OpenBGI_Delete(host->engine);
     if (fb_tex) SDL_DestroyTexture(fb_tex);
-    free(frame);
-    free(req);
-    free(host);
+    if (blur_tex) SDL_DestroyTexture(blur_tex);
+    free(frame); free(req); free(host);
+    free(blur_src); free(blur_tmp); free(blur_dst); free(perf);
     return ok;
 }
 
@@ -425,7 +651,6 @@ int main(int argc, char **argv) {
     int is_full_ram = (at == AppletType_Application || at == AppletType_SystemApplication) ? 1 : 0;
     host_log_printf("AppletType = %d (%s)", (int)at, applet_type_name(at));
 
-    /* Auto-create <nro_dir>/games and <nro_dir>/data on first boot */
     char games_dir[640];
     char data_dir[640];
     snprintf(games_dir, sizeof(games_dir), "%s/games", nro_dir);
@@ -436,9 +661,9 @@ int main(int argc, char **argv) {
     host_log_printf("Ensured games_dir='%s' (ok=%d), data_dir='%s' (ok=%d)",
                     games_dir, games_ok, data_dir, data_ok);
 
-    /* Use deterministic positional mapping on Switch:
-     * SDL_CONTROLLER_BUTTON_B = East (Switch A), BUTTON_A = South (Switch B),
-     * SDL_CONTROLLER_BUTTON_Y = North (Switch X), BUTTON_X = West (Switch Y). */
+    HostSettings settings;
+    host_settings_load(&settings, nro_dir);
+
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
 
     host_log_printf("Step 1: SDL_Init...");
@@ -453,8 +678,8 @@ int main(int argc, char **argv) {
         "OpenBGI Switch",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
-        1280,
-        720,
+        SCREEN_W,
+        SCREEN_H,
         SDL_WINDOW_FULLSCREEN_DESKTOP);
     if (!win) {
         host_log_printf("ERROR: SDL_CreateWindow failed: %s", SDL_GetError());
@@ -489,6 +714,10 @@ int main(int argc, char **argv) {
             status_banner, engine_profile, sizeof(engine_profile),
             selected_game, sizeof(selected_game));
 
+        if (act == HOST_MENU_SETTINGS) {
+            host_settings_run_ui(ren, &pad, &pad_id, &settings, nro_dir);
+            continue;
+        }
         if (act != HOST_MENU_LAUNCH || selected_game[0] == '\0') {
             break;
         }
@@ -496,7 +725,7 @@ int main(int argc, char **argv) {
         status_banner[0] = '\0';
         (void)run_game_session(
             ren, &pad, &pad_id, nro_dir, data_dir, selected_game,
-            engine_profile, status_banner, sizeof(status_banner));
+            engine_profile, &settings, status_banner, sizeof(status_banner));
     }
 
     host_log_printf("Final teardown...");
