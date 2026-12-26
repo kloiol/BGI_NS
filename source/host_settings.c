@@ -134,56 +134,59 @@ void host_gaussian_blur_argb(const uint32_t *src, uint32_t *dst, uint32_t *tmp,
     if (radius < 1) radius = 1;
     if (radius > 24) radius = 24;
 
-    float weights[49];
+    float fweights[49];
     float sum = 0.0f;
     float inv2s2 = 1.0f / (2.0f * sigma * sigma);
     for (int i = -radius; i <= radius; ++i) {
         float wv = expf(-(float)(i * i) * inv2s2);
-        weights[i + radius] = wv;
+        fweights[i + radius] = wv;
         sum += wv;
     }
+    uint32_t weights[49];
     for (int i = 0; i <= 2 * radius; ++i) {
-        weights[i] /= sum;
+        weights[i] = (uint32_t)((fweights[i] / sum) * 65536.0f + 0.5f);
     }
 
-    /* Horizontal pass: src -> tmp */
+    /* Horizontal pass (Q16 integer weights) with transposed write into tmp (x * h + y)
+     * so the vertical pass reads sequentially along cache lines. */
     for (int y = 0; y < h; ++y) {
         const uint32_t *srow = src + (size_t)y * (size_t)w;
-        uint32_t *trow = tmp + (size_t)y * (size_t)w;
         for (int x = 0; x < w; ++x) {
-            float r = 0.0f, g = 0.0f, b = 0.0f;
+            uint32_t r = 32768u, g = 32768u, b = 32768u;
             for (int k = -radius; k <= radius; ++k) {
                 int sx = clampi(x + k, 0, w - 1);
                 uint32_t px = srow[sx];
-                float wt = weights[k + radius];
-                r += (float)((px >> 16) & 0xFFu) * wt;
-                g += (float)((px >> 8) & 0xFFu) * wt;
-                b += (float)(px & 0xFFu) * wt;
+                uint32_t wt = weights[k + radius];
+                r += ((px >> 16) & 0xFFu) * wt;
+                g += ((px >> 8) & 0xFFu) * wt;
+                b += (px & 0xFFu) * wt;
             }
-            trow[x] = 0xFF000000u |
-                      ((uint32_t)clampi((int)(r + 0.5f), 0, 255) << 16) |
-                      ((uint32_t)clampi((int)(g + 0.5f), 0, 255) << 8) |
-                      (uint32_t)clampi((int)(b + 0.5f), 0, 255);
+            tmp[(size_t)x * (size_t)h + (size_t)y] =
+                0xFF000000u |
+                ((uint32_t)clampi((int)(r >> 16), 0, 255) << 16) |
+                ((uint32_t)clampi((int)(g >> 16), 0, 255) << 8) |
+                (uint32_t)clampi((int)(b >> 16), 0, 255);
         }
     }
 
-    /* Vertical pass: tmp -> dst */
-    for (int y = 0; y < h; ++y) {
-        uint32_t *drow = dst + (size_t)y * (size_t)w;
-        for (int x = 0; x < w; ++x) {
-            float r = 0.0f, g = 0.0f, b = 0.0f;
+    /* Vertical pass reading sequential rows of transposed tmp -> dst */
+    for (int x = 0; x < w; ++x) {
+        const uint32_t *tcol = tmp + (size_t)x * (size_t)h;
+        for (int y = 0; y < h; ++y) {
+            uint32_t r = 32768u, g = 32768u, b = 32768u;
             for (int k = -radius; k <= radius; ++k) {
                 int sy = clampi(y + k, 0, h - 1);
-                uint32_t px = tmp[(size_t)sy * (size_t)w + (size_t)x];
-                float wt = weights[k + radius];
-                r += (float)((px >> 16) & 0xFFu) * wt;
-                g += (float)((px >> 8) & 0xFFu) * wt;
-                b += (float)(px & 0xFFu) * wt;
+                uint32_t px = tcol[sy];
+                uint32_t wt = weights[k + radius];
+                r += ((px >> 16) & 0xFFu) * wt;
+                g += ((px >> 8) & 0xFFu) * wt;
+                b += (px & 0xFFu) * wt;
             }
-            drow[x] = 0xFF000000u |
-                      ((uint32_t)clampi((int)(r + 0.5f), 0, 255) << 16) |
-                      ((uint32_t)clampi((int)(g + 0.5f), 0, 255) << 8) |
-                      (uint32_t)clampi((int)(b + 0.5f), 0, 255);
+            dst[(size_t)y * (size_t)w + (size_t)x] =
+                0xFF000000u |
+                ((uint32_t)clampi((int)(r >> 16), 0, 255) << 16) |
+                ((uint32_t)clampi((int)(g >> 16), 0, 255) << 8) |
+                (uint32_t)clampi((int)(b >> 16), 0, 255);
         }
     }
 }

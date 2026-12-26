@@ -17,7 +17,7 @@ DATA        := data
 
 APP_TITLE   := OpenBGI Switch
 APP_AUTHOR  := OpenBGI Switch Contributors
-APP_VERSION := 0.12.0
+APP_VERSION := 0.14.0
 
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
@@ -25,6 +25,7 @@ PKG_CONFIG  := $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config
 SDL2_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl2)
 SDL2_LIBS   := $(shell $(PKG_CONFIG) --static --libs sdl2)
 FT_LIBS     := $(shell $(PKG_CONFIG) --static --libs freetype2)
+VORBIS_LIBS := $(shell $(PKG_CONFIG) --exists vorbisfile 2>/dev/null && $(PKG_CONFIG) --static --libs vorbisfile)
 
 OPENBGI_LIB := $(TOPDIR)/external/openbgi/bin/linux/libopenbgi-arm64.a
 
@@ -33,15 +34,16 @@ INCLUDE_DIRS := -I$(TOPDIR)/source \
                 -I$(LIBNX)/include \
                 -I$(PORTLIBS)/include
 
-CFLAGS := -std=c99 -O2 -Wall -Wextra -ffunction-sections \
+CFLAGS := -std=c99 -O3 -fomit-frame-pointer -ftree-vectorize \
+          -Wall -Wextra -ffunction-sections -fdata-sections \
           $(ARCH) $(DEFINES) -D__SWITCH__ -D_POSIX_C_SOURCE=200809L \
           $(SDL2_CFLAGS) $(INCLUDE_DIRS)
 
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
-LDFLAGS  := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS  := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
-LIBS := $(OPENBGI_LIB) $(FT_LIBS) $(SDL2_LIBS) -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm
+LIBS := $(OPENBGI_LIB) $(VORBIS_LIBS) $(FT_LIBS) $(SDL2_LIBS) -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm
 
 LIBDIRS := $(PORTLIBS) $(LIBNX)
 

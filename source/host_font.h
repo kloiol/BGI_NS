@@ -8,6 +8,8 @@
 extern "C" {
 #endif
 
+void host_ui_shutdown_font(void);
+
 void host_ui_fill_rect(SDL_Renderer *ren, SDL_Rect r,
                        uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca);
 
