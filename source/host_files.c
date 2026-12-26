@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "host_files.h"
+#include "host_log.h"
 #include <switch.h>
 
 #include <ctype.h>
@@ -82,8 +83,10 @@ typedef struct DirCacheSlot {
 
 static DirCacheSlot g_dir_cache[DIR_CACHE_MAX_DIRS];
 static uint32_t g_dir_cache_clock = 1;
+static Mutex g_dir_cache_mtx = 0;
 
 static void dir_cache_clear(void) {
+    mutexLock(&g_dir_cache_mtx);
     for (int i = 0; i < DIR_CACHE_MAX_DIRS; ++i) {
         g_dir_cache[i].dir_path[0] = '\0';
         g_dir_cache[i].count = 0;
@@ -91,6 +94,7 @@ static void dir_cache_clear(void) {
         g_dir_cache[i].exists = 0;
         g_dir_cache[i].stamp = 0;
     }
+    mutexUnlock(&g_dir_cache_mtx);
 }
 
 static void dir_cache_invalidate_for_file(const char *file_path) {
@@ -104,6 +108,7 @@ static void dir_cache_invalidate_for_file(const char *file_path) {
         return;
     }
     size_t dlen = (size_t)(slash - file_path);
+    mutexLock(&g_dir_cache_mtx);
     for (int i = 0; i < DIR_CACHE_MAX_DIRS; ++i) {
         if (g_dir_cache[i].dir_path[0] != '\0' &&
             strlen(g_dir_cache[i].dir_path) == dlen &&
@@ -115,6 +120,7 @@ static void dir_cache_invalidate_for_file(const char *file_path) {
             g_dir_cache[i].stamp = 0;
         }
     }
+    mutexUnlock(&g_dir_cache_mtx);
 }
 
 static DirCacheSlot *dir_cache_get_slot(const char *dir_path) {
@@ -195,12 +201,14 @@ static int dir_cache_lookup_fast(const char *dir_path,
                                  char *out_name,
                                  size_t out_cap,
                                  int *out_is_dir) {
+    mutexLock(&g_dir_cache_mtx);
     DirCacheSlot *sl = dir_cache_get_slot(dir_path);
     /* Fast exact-case pass first, then case-insensitive pass */
     for (int i = 0; i < sl->count; ++i) {
         if (strcmp(sl->names[i], seg) == 0) {
             copy_str(out_name, out_cap, sl->names[i]);
             if (out_is_dir) *out_is_dir = (int)sl->is_dir[i];
+            mutexUnlock(&g_dir_cache_mtx);
             return 1;
         }
     }
@@ -208,10 +216,13 @@ static int dir_cache_lookup_fast(const char *dir_path,
         if (ci_eq(sl->names[i], seg)) {
             copy_str(out_name, out_cap, sl->names[i]);
             if (out_is_dir) *out_is_dir = (int)sl->is_dir[i];
+            mutexUnlock(&g_dir_cache_mtx);
             return 1;
         }
     }
-    return sl->complete ? 0 : -1;
+    int res = sl->complete ? 0 : -1;
+    mutexUnlock(&g_dir_cache_mtx);
+    return res;
 }
 
 static void mkdir_p(const char *path) {
@@ -422,6 +433,13 @@ static void *open_native_mode_fast(const char *path, int mode, int known_state, 
     FILE *f = NULL;
     if (mode == OPENBGI_OPEN_READ) {
         f = fopen(path, "rb");
+        if (!f && existed) {
+            static uint32_t g_fopen_fail_log = 0;
+            uint32_t cnt = __atomic_add_fetch(&g_fopen_fail_log, 1u, __ATOMIC_RELAXED);
+            if (cnt <= 20u) {
+                host_log_printf("HostFiles: fopen('%s', 'rb') FAILED (errno=%d)", path, errno);
+            }
+        }
     } else if (mode == OPENBGI_OPEN_CREATE) {
         f = fopen(path, "w+b");
         if (f && !existed) dir_cache_invalidate_for_file(path);
@@ -768,6 +786,9 @@ static void *fs_native_open(void *user, const char *path, int mode) {
     if (!path) return NULL;
     char trimmed[1024];
     copy_str(trimmed, sizeof(trimmed), path);
+    for (char *c = trimmed; *c; ++c) {
+        if (*c == '\\') *c = '/';
+    }
     const char *slash = strrchr(trimmed, '/');
     if (slash && slash > trimmed) {
         char dpath[1024];

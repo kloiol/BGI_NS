@@ -1191,13 +1191,14 @@ def patch_font_cache(root: Path) -> None:
 
 
 def patch_sound_streaming(root: Path) -> None:
-    """P0: Skip unity-gain double conversion in Wm_ApplyGain, stream character
-    voice SE Vorbis clips incrementally instead of synchronous whole-file
-    decoding on the main thread, smooth Voice_Pump chunk sizes, and read .arc
-    audio headers in one bulk Fs_FileRead."""
-    # 1. src/snd/bw/pcm.c: unity gain fast-path + Q15 fixed-point scaling
+    """P0/V21: Fast Q15 Wm_ApplyGain + sound-pipeline diagnostics across
+    pcm.c, source.c, se.c, and voice.c (upstream WmSource_OpenArc loop kept
+    intact since host_files.c already provides a 128 KB stdio read buffer)."""
+    # 1. src/snd/bw/pcm.c: unity gain fast-path + Q15 fixed-point scaling + gain trace
     pcm_p = root / "src/snd/bw/pcm.c"
     pcm_s = pcm_p.read_text(encoding="utf-8")
+    if "#include <stdio.h>" not in pcm_s:
+        pcm_s = "#include <stdio.h>\n" + pcm_s
     if "/* Fast Wm_ApplyGain */" not in pcm_s:
         old_gain = (
             "void Wm_ApplyGain(const WmStream_t* s, int16_t* p, uint32_t samples)\n"
@@ -1218,8 +1219,15 @@ def patch_sound_streaming(root: Path) -> None:
             "/* Fast Wm_ApplyGain */\n"
             "void Wm_ApplyGain(const WmStream_t* s, int16_t* p, uint32_t samples)\n"
             "{\n"
+            "\tstatic uint32_t s_gainLog = 0;\n"
             "\tuint32_t i;\n"
             "\tint32_t gainQ15;\n"
+            "\tif(s_gainLog < 10u)\n"
+            "\t{\n"
+            "\t\ts_gainLog++;\n"
+            "\t\tfprintf(stderr, \"openbgi-snd: Wm_ApplyGain #%u gain=%.4f samples=%u\\n\",\n"
+            "\t\t\t(unsigned)s_gainLog, s->gain, (unsigned)samples);\n"
+            "\t}\n"
             "\tif(s->gain == 1.0)\n"
             "\t\treturn;\n"
             "\tif(s->gain == 0.0)\n"
@@ -1243,12 +1251,12 @@ def patch_sound_streaming(root: Path) -> None:
             raise RuntimeError("Wm_ApplyGain not found in pcm.c")
         pcm_p.write_text(pcm_s.replace(old_gain, new_gain, 1), encoding="utf-8")
 
-    # (V20: Removed se.c streamSe / voice.c SE-ring patch to prevent bwFile use-after-free)
-
-    # 4. src/snd/bw/source.c: read whole archive index in 1 Fs_FileRead in WmSource_OpenArc
+    # 2. src/snd/bw/source.c: keep upstream loop intact + log WmSource_OpenArc lookups
     src_p = root / "src/snd/bw/source.c"
     src_s = src_p.read_text(encoding="utf-8")
-    if "/* Bulk index read */" not in src_s:
+    if "#include <stdio.h>" not in src_s:
+        src_s = "#include <stdio.h>\n" + src_s
+    if "/* V21 WmSource_OpenArc trace */" not in src_s:
         old_loop = (
             "\tfor(i = 0; i < count && !found; i++)\n"
             "\t{\n"
@@ -1271,37 +1279,104 @@ def patch_sound_streaming(root: Path) -> None:
             "\t}"
         )
         new_loop = (
-            "\t/* Bulk index read */\n"
-            "\tif(count > 0 && count <= 0x100000u)\n"
+            old_loop + "\n"
+            "\t/* V21 WmSource_OpenArc trace */\n"
             "\t{\n"
-            "\t\tuint32_t idxBytes = count * recSize;\n"
-            "\t\tuint8_t* raw = (uint8_t*)BGI_Alloc(idxBytes);\n"
-            "\t\tif(Fs_FileRead(f, raw, idxBytes) == idxBytes)\n"
+            "\t\tstatic uint32_t s_arcLog = 0;\n"
+            "\t\tif((s_arcLog < 25u || !found) && s_arcLog < 60u)\n"
             "\t\t{\n"
-            "\t\t\tfor(i = 0; i < count && !found; i++)\n"
-            "\t\t\t{\n"
-            "\t\t\t\tconst uint8_t* e = raw + (size_t)i * recSize;\n"
-            "\t\t\t\tchar nm[0x60];\n"
-            "\t\t\t\tuint32_t k;\n"
-            "\t\t\t\tmemcpy(nm, e, nameSize);\n"
-            "\t\t\t\tnm[nameSize - 1] = 0;\n"
-            "\t\t\t\tfor(k = 0; nm[k]; k++)\n"
-            "\t\t\t\t\tif(nm[k] >= 'A' && nm[k] <= 'Z')\n"
-            "\t\t\t\t\t\tnm[k] = (char)(nm[k] + 32);\n"
-            "\t\t\t\tif(strcmp(nm, want) == 0)\n"
-            "\t\t\t\t{\n"
-            "\t\t\t\t\tmemcpy(&off, e + nameSize, 4);\n"
-            "\t\t\t\t\tmemcpy(&size, e + nameSize + 4, 4);\n"
-            "\t\t\t\t\tfound = 1;\n"
-            "\t\t\t\t}\n"
-            "\t\t\t}\n"
+            "\t\t\ts_arcLog++;\n"
+            "\t\t\tfprintf(stderr, \"openbgi-snd: WmSource_OpenArc #%u want='%s' found=%d count=%u rec=%u off=%u size=%u\\n\",\n"
+            "\t\t\t\t(unsigned)s_arcLog, want, found, (unsigned)count, (unsigned)recSize, (unsigned)off, (unsigned)size);\n"
             "\t\t}\n"
-            "\t\tBGI_Free(raw);\n"
             "\t}"
         )
         if old_loop not in src_s:
             raise RuntimeError("WmSource_OpenArc index loop not found in source.c")
         src_p.write_text(src_s.replace(old_loop, new_loop, 1), encoding="utf-8")
+
+    # 3. src/snd/wm/se.c: log WmStream_Open outcomes for SE/voice clips
+    se_p = root / "src/snd/wm/se.c"
+    se_s = se_p.read_text(encoding="utf-8")
+    if "#include <stdio.h>" not in se_s:
+        se_s = "#include <stdio.h>\n" + se_s
+    if "/* V21 SE trace */" not in se_s:
+        old_se = (
+            "\t\tsrc = WmSource_FromMemory(bwFile, hdr->headerSize + hdr->dataSize);\n"
+            "\t\ts = WmStream_Open(o, src, gain, 1, &err);"
+        )
+        new_se = (
+            old_se + "\n"
+            "\t\t/* V21 SE trace */\n"
+            "\t\t{\n"
+            "\t\t\tstatic uint32_t s_seLog = 0;\n"
+            "\t\t\tif((s_seLog < 25u || !s || err != 0) && s_seLog < 60u)\n"
+            "\t\t\t{\n"
+            "\t\t\t\ts_seLog++;\n"
+            "\t\t\t\tfprintf(stderr, \"openbgi-snd: SE WmStream_Open #%u codec=%u rate=%u frames=%u gain=%.3f -> s=%p err=%d\\n\",\n"
+            "\t\t\t\t\t(unsigned)s_seLog, (unsigned)hdr->codec, (unsigned)hdr->rate, (unsigned)hdr->frames, gain, (const void*)s, err);\n"
+            "\t\t\t}\n"
+            "\t\t}"
+        )
+        if old_se not in se_s:
+            raise RuntimeError("WmStream_Open call not found in se.c")
+        se_p.write_text(se_s.replace(old_se, new_se, 1), encoding="utf-8")
+
+    # 4. src/snd/wm/voice.c: log Voice_Attach for BGM and SE voices
+    vc_p = root / "src/snd/wm/voice.c"
+    vc_s = vc_p.read_text(encoding="utf-8")
+    if "#include <stdio.h>" not in vc_s:
+        vc_s = "#include <stdio.h>\n" + vc_s
+    if "/* V21 Voice_Attach trace */" not in vc_s:
+        old_va = (
+            "\tif(v->isBgm)\n"
+            "\t{\n"
+            "\t\tBGI_Free(v->ring);\n"
+            "\t\tv->ringFrames = v->rate * WM_RING_SECONDS;"
+        )
+        new_va = (
+            "\t/* V21 Voice_Attach trace */\n"
+            "\t{\n"
+            "\t\tstatic uint32_t s_vaLog = 0;\n"
+            "\t\tif(s_vaLog < 30u)\n"
+            "\t\t{\n"
+            "\t\t\ts_vaLog++;\n"
+            "\t\t\tfprintf(stderr, \"openbgi-snd: Voice_Attach #%u isBgm=%d rate=%u ch=%u samples=%p frames=%u\\n\",\n"
+            "\t\t\t\t(unsigned)s_vaLog, v->isBgm, (unsigned)v->rate, (unsigned)v->channels,\n"
+            "\t\t\t\t(const void*)WmStream_Samples(s), (unsigned)WmStream_Frames(s));\n"
+            "\t\t}\n"
+            "\t}\n" + old_va
+        )
+        if old_va not in vc_s:
+            raise RuntimeError("Voice_Attach block not found in voice.c")
+        vc_s = vc_s.replace(old_va, new_va, 1)
+    if "/* V21 Voice_Pump trace */" not in vc_s:
+        old_vp = (
+            "\t\t\tr = WmStream_Decode(v->stream, v->ring + (size_t)w * v->channels, n);\n"
+            "\t\t\tv->ringCount += r;\n"
+            "\t\t\tgot += r;\n"
+            "\t\t\tif(r != n)"
+        )
+        new_vp = (
+            "\t\t\tr = WmStream_Decode(v->stream, v->ring + (size_t)w * v->channels, n);\n"
+            "\t\t\tv->ringCount += r;\n"
+            "\t\t\tgot += r;\n"
+            "\t\t\t/* V21 Voice_Pump trace */\n"
+            "\t\t\t{\n"
+            "\t\t\t\tstatic uint32_t s_vpLog = 0;\n"
+            "\t\t\t\tif((s_vpLog < 15u || r != n) && s_vpLog < 50u)\n"
+            "\t\t\t\t{\n"
+            "\t\t\t\t\ts_vpLog++;\n"
+            "\t\t\t\t\tfprintf(stderr, \"openbgi-snd: Voice_Pump #%u r=%u/%u ring=%u/%u cont=%d\\n\",\n"
+            "\t\t\t\t\t\t(unsigned)s_vpLog, (unsigned)r, (unsigned)n, (unsigned)v->ringCount, (unsigned)v->ringFrames, WmStream_Continues(v->stream));\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t\tif(r != n)"
+        )
+        if old_vp not in vc_s:
+            raise RuntimeError("Voice_Pump decode block not found in voice.c")
+        vc_s = vc_s.replace(old_vp, new_vp, 1)
+    vc_p.write_text(vc_s, encoding="utf-8")
 
 
 def patch_arc_cache(root: Path) -> None:
@@ -1342,6 +1417,47 @@ def patch_arc_cache(root: Path) -> None:
             "}"
         )
         new_ctor = (
+            "#define ARC_OPEN_POOL_MAX 6\n"
+            "static FileSet_t* g_arcOpenPool[ARC_OPEN_POOL_MAX];\n"
+            "static uint32_t g_arcOpenStamp[ARC_OPEN_POOL_MAX];\n"
+            "static uint32_t g_arcOpenClock = 1u;\n\n"
+            "static void ArcPool_Release(FileSet_t* s)\n"
+            "{\n"
+            "\tint i;\n"
+            "\tfor(i = 0; i < ARC_OPEN_POOL_MAX; i++)\n"
+            "\t\tif(g_arcOpenPool[i] == s)\n"
+            "\t\t{\n"
+            "\t\t\tg_arcOpenPool[i] = NULL;\n"
+            "\t\t\tg_arcOpenStamp[i] = 0;\n"
+            "\t\t}\n"
+            "}\n\n"
+            "static void ArcPool_Touch(FileSet_t* s)\n"
+            "{\n"
+            "\tint i, best = 0;\n"
+            "\tuint32_t oldest = 0xffffffffu;\n"
+            "\tfor(i = 0; i < ARC_OPEN_POOL_MAX; i++)\n"
+            "\t{\n"
+            "\t\tif(g_arcOpenPool[i] == s)\n"
+            "\t\t{\n"
+            "\t\t\tg_arcOpenStamp[i] = g_arcOpenClock++;\n"
+            "\t\t\treturn;\n"
+            "\t\t}\n"
+            "\t\tif(!g_arcOpenPool[i])\n"
+            "\t\t{\n"
+            "\t\t\tbest = i;\n"
+            "\t\t\toldest = 0;\n"
+            "\t\t}\n"
+            "\t\telse if(g_arcOpenStamp[i] < oldest)\n"
+            "\t\t{\n"
+            "\t\t\toldest = g_arcOpenStamp[i];\n"
+            "\t\t\tbest = i;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tif(g_arcOpenPool[best] && g_arcOpenPool[best] != s)\n"
+            "\t\tFile_Close(&g_arcOpenPool[best]->dataFile);\n"
+            "\tg_arcOpenPool[best] = s;\n"
+            "\tg_arcOpenStamp[best] = g_arcOpenClock++;\n"
+            "}\n\n"
             "static uint32_t ArcHashName(const char* name)\n"
             "{\n"
             "\tuint32_t h = 2166136261u;\n"
@@ -1376,6 +1492,7 @@ def patch_arc_cache(root: Path) -> None:
             "}"
         )
         new_dtor = (
+            "\tArcPool_Release(s);\n"
             "\tFile_Close(&s->dataFile);\n"
             "\tFile_Dtor(&s->dataFile);\n"
             "\tBGI_Free(s->hashBuckets);\n"
@@ -1423,9 +1540,11 @@ def patch_arc_cache(root: Path) -> None:
             "\t\tstrcpy(s->name, path);\n"
             "\t\tSjisStrLwr(o, s->name);\n"
             "\t\ts->loaded = 1;\n"
+            "\t\tArcPool_Release(s);\n"
             "\t\tFile_Close(&s->dataFile);\n"
             "\t\ts->dataFile = f;\n"
             "\t\tf.h = NULL;\n"
+            "\t\tArcPool_Touch(s);\n"
             "\t}\n"
             "\tFile_Dtor(&f);\n"
             "\treturn r;\n"
@@ -1567,6 +1686,7 @@ def patch_arc_cache(root: Path) -> None:
             "\t\treturn ARC_ERR_NOT_FOUND;\n"
             "\tif(!s->dataFile.h && !File_OpenRead(o, &s->dataFile, s->name))\n"
             "\t\treturn ARC_ERR_OPEN;\n"
+            "\tArcPool_Touch(s);\n"
             "\tif(size == 0)\n"
             "\t\tsize = e->size;\n"
             "\tif(size > e->size)\n"
@@ -1596,6 +1716,7 @@ def patch_arc_cache(root: Path) -> None:
         )
         new_rst = (
             "\t\ts->loaded = 0;\n"
+            "\t\tArcPool_Release(s);\n"
             "\t\tFile_Close(&s->dataFile);\n"
             "\t\tBGI_Free(s->hashBuckets);\n"
             "\t\ts->hashBuckets = NULL;\n"
