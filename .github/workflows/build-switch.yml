@@ -1,0 +1,88 @@
+name: Build Switch NRO
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      enable_ffmovie:
+        description: "Link switch-ffmpeg for cutscene playback"
+        type: boolean
+        default: false
+      openbgi_wired:
+        description: "Build with OPENBGI_WIRED=1 (after wiring source/openbgi_adapter.c)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-switch:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITA64: /opt/devkitpro/devkitA64
+      PORTLIBS: /opt/devkitpro/portlibs/switch
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Fetch OpenBGI source if not present as submodule
+        run: |
+          if [ ! -f external/openbgi/include/openbgi.h ]; then
+            mkdir -p external
+            git clone --depth 1 https://github.com/Cytlan/openbgi.git external/openbgi
+          fi
+
+      - name: Verify preinstalled Switch portlibs
+        run: |
+          source /opt/devkitpro/switchvars.sh
+          echo "SDL2 version: $(aarch64-none-elf-pkg-config --modversion sdl2)"
+
+      - name: Build Switch .nro
+        run: |
+          source /opt/devkitpro/switchvars.sh
+          FFMOVIE_FLAG=0
+          WIRED_FLAG=0
+          if [ "${{ inputs.enable_ffmovie }}" = "true" ]; then
+            FFMOVIE_FLAG=1
+          fi
+          if [ "${{ inputs.openbgi_wired }}" = "true" ]; then
+            WIRED_FLAG=1
+          fi
+          make -j"$(nproc)" ENABLE_FFMOVIE="$FFMOVIE_FLAG" OPENBGI_WIRED="$WIRED_FLAG"
+
+      - name: Stage release bundle
+        run: |
+          mkdir -p dist/switch/openbgi
+          cp *.nro dist/switch/openbgi/
+
+      - name: Upload .nro artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbgi-switch-nro
+          path: dist/switch/openbgi/*.nro
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/switch/openbgi/*.nro
