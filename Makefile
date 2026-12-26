@@ -18,44 +18,27 @@ INCLUDES    := source external/openbgi/include
 
 APP_TITLE   := OpenBGI Switch
 APP_AUTHOR  := OpenBGI Switch Contributors
-APP_VERSION := 0.1.0
-
-ENABLE_FFMOVIE ?= 0
-OPENBGI_WIRED  ?= 0
+APP_VERSION := 0.3.0
 
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
+PKG_CONFIG  := $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config
+SDL2_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl2)
+SDL2_LIBS   := $(shell $(PKG_CONFIG) --static --libs sdl2)
+FT_LIBS     := $(shell $(PKG_CONFIG) --static --libs freetype2)
+
+OPENBGI_LIB := $(TOPDIR)/external/openbgi/bin/linux/libopenbgi-arm64.a
+
 CFLAGS := -std=c99 -O2 -Wall -Wextra -ffunction-sections \
-          $(ARCH) $(DEFINES) -D__SWITCH__
-
-SDL2_CFLAGS := $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config --cflags sdl2)
-SDL2_LIBS   := $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config --libs sdl2)
-
-CFLAGS += $(SDL2_CFLAGS)
-
-ifeq ($(OPENBGI_WIRED),1)
-  CFLAGS += -DOPENBGI_WIRED=1
-endif
-
-ifeq ($(ENABLE_FFMOVIE),1)
-  CFLAGS += -DENABLE_FFMOVIE=1
-  FFMPEG_LIBS := -lavformat -lavcodec -lavutil -lswscale -lswresample
-else
-  FFMPEG_LIBS :=
-endif
+          $(ARCH) $(DEFINES) -D__SWITCH__ -D_POSIX_C_SOURCE=200809L $(SDL2_CFLAGS)
 
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
 LDFLAGS  := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS := $(SDL2_LIBS) $(FFMPEG_LIBS) -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm
+LIBS := $(OPENBGI_LIB) $(FT_LIBS) $(SDL2_LIBS) -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm
 
-ifeq ($(OPENBGI_WIRED),1)
-  LIBDIRS += external/openbgi
-  LIBS    := -lopenbgi $(LIBS)
-endif
-
-LIBDIRS += $(PORTLIBS) $(LIBNX)
+LIBDIRS := $(PORTLIBS) $(LIBNX)
 
 #---------------------------------------------------------------------------------
 ifneq ($(BUILD),$(notdir $(CURDIR)))
@@ -98,7 +81,7 @@ DEPENDS := $(OFILES:.o=.d)
 all: $(OUTPUT).nro
 
 $(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
-$(OUTPUT).elf: $(OFILES)
+$(OUTPUT).elf: $(OFILES) $(OPENBGI_LIB)
 
 -include $(DEPENDS)
 
