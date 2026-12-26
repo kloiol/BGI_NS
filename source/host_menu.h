@@ -9,19 +9,11 @@ extern "C" {
 #endif
 
 typedef enum HostMenuAction {
-    HOST_MENU_EXIT = 0,
-    HOST_MENU_LAUNCH = 1
+    HOST_MENU_EXIT     = 0,
+    HOST_MENU_LAUNCH   = 1,
+    HOST_MENU_SETTINGS = 2
 } HostMenuAction;
 
-/*
- * Displays the touch-friendly + controller-friendly game picker menu.
- * Scans games_dir, allows tapping a game to launch, cycling the OpenBGI
- * engine profile (AUTO / 1.644 / 1.640 / 1.653 / ...), refreshing the list,
- * or exiting to hbmenu.
- *
- * engine_profile_io is an in/out buffer (e.g. "AUTO" or "1.644").
- * If HOST_MENU_LAUNCH is returned, out_game_path receives the selected game path.
- */
 HostMenuAction host_menu_run(SDL_Renderer *ren,
                              SDL_GameController **pad_io,
                              SDL_JoystickID *pad_id_io,

@@ -61,6 +61,80 @@ static int wildcard_match_ci(const char *pat, const char *str) {
     return *str == '\0';
 }
 
+
+/* Lightweight directory listing cache to prevent FAT32 opendir() storms
+ * when OpenBGI probes save slots or opens menus. */
+#define DIR_CACHE_MAX_DIRS 16
+#define DIR_CACHE_MAX_ENTS 512
+
+typedef struct DirCacheSlot {
+    char dir_path[512];
+    char names[DIR_CACHE_MAX_ENTS][128];
+    int count;
+    uint32_t stamp;
+} DirCacheSlot;
+
+static DirCacheSlot g_dir_cache[DIR_CACHE_MAX_DIRS];
+static uint32_t g_dir_cache_clock = 1;
+
+static void dir_cache_clear(void) {
+    for (int i = 0; i < DIR_CACHE_MAX_DIRS; ++i) {
+        g_dir_cache[i].dir_path[0] = '\0';
+        g_dir_cache[i].count = 0;
+        g_dir_cache[i].stamp = 0;
+    }
+}
+
+static int dir_cache_lookup_ci(const char *dir_path, const char *seg, char *out_name, size_t out_cap) {
+    int slot_idx = -1;
+    for (int i = 0; i < DIR_CACHE_MAX_DIRS; ++i) {
+        if (g_dir_cache[i].dir_path[0] != '\0' && strcmp(g_dir_cache[i].dir_path, dir_path) == 0) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx < 0) {
+        /* Evict oldest or empty slot */
+        uint32_t best = 0xFFFFFFFFu;
+        slot_idx = 0;
+        for (int i = 0; i < DIR_CACHE_MAX_DIRS; ++i) {
+            if (g_dir_cache[i].dir_path[0] == '\0') {
+                slot_idx = i;
+                break;
+            }
+            if (g_dir_cache[i].stamp < best) {
+                best = g_dir_cache[i].stamp;
+                slot_idx = i;
+            }
+        }
+        DirCacheSlot *sl = &g_dir_cache[slot_idx];
+        copy_str(sl->dir_path, sizeof(sl->dir_path), dir_path);
+        sl->count = 0;
+        DIR *d = opendir(dir_path);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL && sl->count < DIR_CACHE_MAX_ENTS) {
+                if (ent->d_name[0] == '.' &&
+                    (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) {
+                    continue;
+                }
+                copy_str(sl->names[sl->count], sizeof(sl->names[0]), ent->d_name);
+                sl->count++;
+            }
+            closedir(d);
+        }
+    }
+    DirCacheSlot *sl = &g_dir_cache[slot_idx];
+    sl->stamp = g_dir_cache_clock++;
+    for (int i = 0; i < sl->count; ++i) {
+        if (ci_eq(sl->names[i], seg)) {
+            copy_str(out_name, out_cap, sl->names[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void mkdir_p(const char *path) {
     char tmp[1024];
     copy_str(tmp, sizeof(tmp), path);
@@ -135,22 +209,12 @@ static int resolve_game_path(const HostFilesCtx *ctx, const char *gpath, char *o
             if (stat(candidate, &st) == 0) {
                 copy_str(out, cap, candidate);
             } else {
-                /* Case-insensitive fallback scan inside current directory */
-                DIR *d = opendir(out);
-                int found = 0;
-                if (d) {
-                    struct dirent *ent;
-                    while ((ent = readdir(d)) != NULL) {
-                        if (ci_eq(ent->d_name, seg)) {
-                            snprintf(candidate, sizeof(candidate), "%s/%s", out, ent->d_name);
-                            copy_str(out, cap, candidate);
-                            found = 1;
-                            break;
-                        }
-                    }
-                    closedir(d);
-                }
-                if (!found) {
+                /* Cached case-insensitive lookup inside current directory */
+                char matched[128];
+                if (dir_cache_lookup_ci(out, seg, matched, sizeof(matched))) {
+                    snprintf(candidate, sizeof(candidate), "%s/%s", out, matched);
+                    copy_str(out, cap, candidate);
+                } else {
                     copy_str(out, cap, candidate);
                 }
             }
@@ -165,18 +229,26 @@ static int resolve_game_path(const HostFilesCtx *ctx, const char *gpath, char *o
 static void *open_native_mode(const char *path, int mode) {
     if (!path) return NULL;
     struct stat st;
-    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return NULL;
+    int existed = (stat(path, &st) == 0);
+    if (existed && S_ISDIR(st.st_mode)) return NULL;
 
+    FILE *f = NULL;
     if (mode == OPENBGI_OPEN_READ) {
-        return fopen(path, "rb");
+        f = fopen(path, "rb");
     } else if (mode == OPENBGI_OPEN_CREATE) {
-        return fopen(path, "w+b");
+        f = fopen(path, "w+b");
+        if (f && !existed) dir_cache_clear();
     } else if (mode == OPENBGI_OPEN_WRITE) {
-        FILE *f = fopen(path, "r+b");
-        if (!f) f = fopen(path, "w+b");
-        return f;
+        f = fopen(path, "r+b");
+        if (!f) {
+            f = fopen(path, "w+b");
+            if (f) dir_cache_clear();
+        }
     }
-    return NULL;
+    if (f) {
+        (void)setvbuf(f, NULL, _IOFBF, 65536);
+    }
+    return f;
 }
 
 static void *fs_open(void *user, const char *path, int mode) {
@@ -259,14 +331,14 @@ static int fs_set_attrs(void *user, const char *path, uint32_t attrs) {
 static int fs_remove(void *user, const char *path) {
     char native[1024];
     if (!resolve_game_path((const HostFilesCtx *)user, path, native, sizeof(native))) return 0;
-    return unlink(native) == 0 ? 1 : 0;
+    if (unlink(native) == 0) { dir_cache_clear(); return 1; } return 0;
 }
 
 static int fs_move(void *user, const char *from, const char *to) {
     char nf[1024], nt[1024];
     if (!resolve_game_path((const HostFilesCtx *)user, from, nf, sizeof(nf))) return 0;
     if (!resolve_game_path((const HostFilesCtx *)user, to, nt, sizeof(nt))) return 0;
-    return rename(nf, nt) == 0 ? 1 : 0;
+    if (rename(nf, nt) == 0) { dir_cache_clear(); return 1; } return 0;
 }
 
 static int fs_copy(void *user, const char *from, const char *to, int fail_if_exists) {
@@ -301,13 +373,13 @@ static int fs_copy(void *user, const char *from, const char *to, int fail_if_exi
 static int fs_make_dir(void *user, const char *path) {
     char native[1024];
     if (!resolve_game_path((const HostFilesCtx *)user, path, native, sizeof(native))) return 0;
-    return mkdir(native, 0755) == 0 ? 1 : 0;
+    if (mkdir(native, 0755) == 0) { dir_cache_clear(); return 1; } return 0;
 }
 
 static int fs_remove_dir(void *user, const char *path) {
     char native[1024];
     if (!resolve_game_path((const HostFilesCtx *)user, path, native, sizeof(native))) return 0;
-    return rmdir(native) == 0 ? 1 : 0;
+    if (rmdir(native) == 0) { dir_cache_clear(); return 1; } return 0;
 }
 
 typedef struct FindHandle {
@@ -511,6 +583,7 @@ static void fs_user_data_dir(void *user, char *buf, size_t n) {
         return;
     }
     mkdir_p(ctx->user_data_dir);
+    dir_cache_clear();
     copy_str(buf, n, ctx->user_data_dir);
 }
 
