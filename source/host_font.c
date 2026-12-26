@@ -1,5 +1,7 @@
 #include "host_font.h"
 
+#include <string.h>
+
 /* Compact 8x8 monochrome bitmap font for ASCII 32..126 (8 bytes/glyph, MSB = left pixel). */
 static const uint8_t FONT8X8[95][8] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /* ' ' */
@@ -99,6 +101,50 @@ static const uint8_t FONT8X8[95][8] = {
     {0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00}  /* '~' */
 };
 
+/* Pre-baked 760x8 ARGB8888 GPU glyph atlas texture: replaces ~2,000 per-pixel
+ * SDL_RenderFillRect calls per frame with 1 vertex-batched texture quad per glyph. */
+#define ATLAS_W (95 * 8)
+#define ATLAS_H 8
+
+static SDL_Renderer *g_atlas_ren = NULL;
+static SDL_Texture *g_atlas_tex = NULL;
+
+void host_ui_shutdown_font(void) {
+    if (g_atlas_tex) {
+        SDL_DestroyTexture(g_atlas_tex);
+        g_atlas_tex = NULL;
+    }
+    g_atlas_ren = NULL;
+}
+
+static SDL_Texture *ensure_font_atlas(SDL_Renderer *ren) {
+    if (!ren) return NULL;
+    if (g_atlas_tex && g_atlas_ren == ren) return g_atlas_tex;
+    if (g_atlas_tex) {
+        SDL_DestroyTexture(g_atlas_tex);
+        g_atlas_tex = NULL;
+    }
+    g_atlas_ren = ren;
+    g_atlas_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+                                    SDL_TEXTUREACCESS_STATIC, ATLAS_W, ATLAS_H);
+    if (!g_atlas_tex) return NULL;
+
+    uint32_t pixels[ATLAS_W * ATLAS_H];
+    for (int gi = 0; gi < 95; ++gi) {
+        for (int row = 0; row < 8; ++row) {
+            uint8_t bits = FONT8X8[gi][row];
+            uint32_t *dst = &pixels[row * ATLAS_W + gi * 8];
+            for (int col = 0; col < 8; ++col) {
+                dst[col] = (bits & (0x80u >> col)) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+            }
+        }
+    }
+    SDL_UpdateTexture(g_atlas_tex, NULL, pixels, ATLAS_W * (int)sizeof(uint32_t));
+    SDL_SetTextureBlendMode(g_atlas_tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(g_atlas_tex, SDL_ScaleModeNearest);
+    return g_atlas_tex;
+}
+
 void host_ui_fill_rect(SDL_Renderer *ren, SDL_Rect r,
                        uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
     SDL_SetRenderDrawColor(ren, cr, cg, cb, ca);
@@ -108,18 +154,22 @@ void host_ui_fill_rect(SDL_Renderer *ren, SDL_Rect r,
 void host_ui_outline_rect(SDL_Renderer *ren, SDL_Rect r, int thickness,
                           uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
     SDL_SetRenderDrawColor(ren, cr, cg, cb, ca);
-    for (int i = 0; i < thickness; ++i) {
-        SDL_Rect t = { r.x + i, r.y + i, r.w - 2 * i, r.h - 2 * i };
-        SDL_RenderDrawRect(ren, &t);
+    SDL_Rect rects[8];
+    int n = thickness < 8 ? thickness : 8;
+    for (int i = 0; i < n; ++i) {
+        rects[i].x = r.x + i;
+        rects[i].y = r.y + i;
+        rects[i].w = r.w - 2 * i;
+        rects[i].h = r.h - 2 * i;
     }
+    if (n > 0) SDL_RenderDrawRects(ren, rects, n);
 }
 
 int host_ui_point_in_rect(int x, int y, SDL_Rect r) {
     return x >= r.x && x < (r.x + r.w) && y >= r.y && y < (r.y + r.h);
 }
 
-static void draw_glyph(SDL_Renderer *ren, int x, int y, int scale, char ch) {
-    unsigned char uc = (unsigned char)ch;
+static void draw_glyph_fallback(SDL_Renderer *ren, int x, int y, int scale, unsigned char uc) {
     if (uc < 32 || uc > 126) uc = '?';
     const uint8_t *rows = FONT8X8[uc - 32];
     for (int row = 0; row < 8; ++row) {
@@ -137,23 +187,41 @@ static void draw_glyph(SDL_Renderer *ren, int x, int y, int scale, char ch) {
 void host_ui_draw_text(SDL_Renderer *ren, int x, int y, int scale,
                        uint8_t r, uint8_t g, uint8_t b,
                        const char *text, int max_chars) {
-    if (!text) return;
-    SDL_SetRenderDrawColor(ren, r, g, b, 255);
+    if (!text || scale <= 0) return;
+    SDL_Texture *atlas = ensure_font_atlas(ren);
+    if (atlas) {
+        SDL_SetTextureColorMod(atlas, r, g, b);
+        SDL_SetTextureAlphaMod(atlas, 255);
+    } else {
+        SDL_SetRenderDrawColor(ren, r, g, b, 255);
+    }
+
     int cx = x;
     int drawn = 0;
+    const int adv = 8 * scale;
     const unsigned char *p = (const unsigned char *)text;
     while (*p) {
         if (max_chars > 0 && drawn >= max_chars) break;
         unsigned char c = *p;
+        unsigned char uc;
         if (c < 0x80) {
-            draw_glyph(ren, cx, y, scale, (char)c);
+            uc = (c >= 32 && c <= 126) ? c : (unsigned char)'?';
             ++p;
         } else {
-            draw_glyph(ren, cx, y, scale, '?');
+            uc = (unsigned char)'?';
             ++p;
             while ((*p & 0xC0) == 0x80) ++p;
         }
-        cx += 8 * scale;
+        if (uc != ' ') {
+            if (atlas) {
+                SDL_Rect src = { (int)(uc - 32) * 8, 0, 8, 8 };
+                SDL_Rect dst = { cx, y, adv, adv };
+                SDL_RenderCopy(ren, atlas, &src, &dst);
+            } else {
+                draw_glyph_fallback(ren, cx, y, scale, uc);
+            }
+        }
+        cx += adv;
         drawn++;
     }
 }
