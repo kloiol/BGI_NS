@@ -48,6 +48,7 @@ typedef struct SwitchThreadPool {
     Thread threads[SWITCH_WORKER_THREADS];
     int thread_created[SWITCH_WORKER_THREADS];
     Mutex queue_mtx;
+    Mutex run_mtx;
     Mutex disp_mtx;
     CondVar wake_cv;
     CondVar done_cv;
@@ -111,6 +112,8 @@ static void switch_pool_run(void *user, OpenBGI_ParallelWorkerFn worker, void *t
         return;
     }
 
+    /* Serialize concurrent callers (e.g., main thread Compositor + background Loader CBG2) */
+    mutexLock(&p->run_mtx);
     mutexLock(&p->disp_mtx);
     p->worker_fn = worker;
     p->task_ctx = task_ctx;
@@ -119,7 +122,7 @@ static void switch_pool_run(void *user, OpenBGI_ParallelWorkerFn worker, void *t
     condvarWakeAll(&p->wake_cv);
     mutexUnlock(&p->disp_mtx);
 
-    /* Core 0 participates alongside Cores 1 & 2 */
+    /* Caller thread participates alongside Cores 1 & 2 */
     worker(task_ctx);
 
     mutexLock(&p->disp_mtx);
@@ -129,6 +132,7 @@ static void switch_pool_run(void *user, OpenBGI_ParallelWorkerFn worker, void *t
     p->worker_fn = NULL;
     p->task_ctx = NULL;
     mutexUnlock(&p->disp_mtx);
+    mutexUnlock(&p->run_mtx);
 }
 
 static void switch_pool_lock(void *user) {
@@ -144,6 +148,7 @@ static void switch_pool_unlock(void *user) {
 static void switch_pool_init(SwitchThreadPool *p, SwitchWorkerArg args[SWITCH_WORKER_THREADS]) {
     memset(p, 0, sizeof(*p));
     mutexInit(&p->queue_mtx);
+    mutexInit(&p->run_mtx);
     mutexInit(&p->disp_mtx);
     condvarInit(&p->wake_cv);
     condvarInit(&p->done_cv);
@@ -287,11 +292,33 @@ static int host_cpu_count(void *user) {
     return 3;
 }
 
+static uint32_t g_audio_cb_count = 0;
+static uint32_t g_audio_nonzero_logged = 0;
+
 static void sdl_audio_callback(void *userdata, Uint8 *stream, int len) {
     SwitchHost *host = (SwitchHost *)userdata;
     int frames = len / (int)(2 * sizeof(int16_t));
     if (host && host->engine && frames > 0) {
         OpenBGI_AudioRead(host->engine, (int16_t *)stream, frames);
+        uint32_t cnt = __atomic_add_fetch(&g_audio_cb_count, 1u, __ATOMIC_RELAXED);
+        if (!__atomic_load_n(&g_audio_nonzero_logged, __ATOMIC_RELAXED)) {
+            const int16_t *pcm = (const int16_t *)stream;
+            int total = frames * 2;
+            int peak = 0;
+            for (int i = 0; i < total; ++i) {
+                int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+                if (v > peak) peak = v;
+            }
+            if (peak > 0) {
+                if (__atomic_exchange_n(&g_audio_nonzero_logged, 1u, __ATOMIC_RELAXED) == 0) {
+                    host_log_printf("Audio: first non-zero PCM on callback #%u (peak=%d, frames=%d)",
+                                    (unsigned)cnt, peak, frames);
+                }
+            } else if (cnt == 1u || cnt == 120u) {
+                host_log_printf("Audio: callback #%u still silent (peak=0, frames=%d)",
+                                (unsigned)cnt, frames);
+            }
+        }
     } else {
         memset(stream, 0, (size_t)len);
     }
@@ -712,9 +739,16 @@ static int run_game_session(SDL_Renderer *ren,
     want.samples = 1024;
     want.callback = sdl_audio_callback;
     want.userdata = host;
-    SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
-    host_log_printf("SDL_OpenAudioDevice -> id=%u (err='%s')",
-                    (unsigned)audio_dev, audio_dev == 0 ? SDL_GetError() : "ok");
+    __atomic_store_n(&g_audio_cb_count, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_audio_nonzero_logged, 0u, __ATOMIC_RELAXED);
+    SDL_AudioSpec have;
+    SDL_zero(have);
+    SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    const char *aud_drv = SDL_GetCurrentAudioDriver();
+    host_log_printf("SDL_OpenAudioDevice -> id=%u (drv='%s', err='%s', freq=%d ch=%d fmt=0x%x samples=%d)",
+                    (unsigned)audio_dev, aud_drv ? aud_drv : "none",
+                    audio_dev == 0 ? SDL_GetError() : "ok",
+                    have.freq, (int)have.channels, (unsigned)have.format, (int)have.samples);
 
     frame->size = (uint32_t)sizeof(*frame);
     req->size = (uint32_t)sizeof(*req);

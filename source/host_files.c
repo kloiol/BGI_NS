@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "host_files.h"
+#include <switch.h>
 
 #include <ctype.h>
 #include <dirent.h>
@@ -362,35 +363,46 @@ static int resolve_game_path(const HostFilesCtx *ctx, const char *gpath, char *o
 #define MAX_WRITABLE_FPS 32
 static FILE *g_writable_fps[MAX_WRITABLE_FPS];
 static int g_writable_fp_count = 0;
+static Mutex g_writable_mtx = 0;
 
 static void writable_fp_register(FILE *fp) {
     if (!fp) return;
+    mutexLock(&g_writable_mtx);
     for (int i = 0; i < MAX_WRITABLE_FPS; ++i) {
         if (g_writable_fps[i] == NULL) {
             g_writable_fps[i] = fp;
-            g_writable_fp_count++;
-            return;
+            __atomic_add_fetch(&g_writable_fp_count, 1, __ATOMIC_RELEASE);
+            break;
         }
     }
+    mutexUnlock(&g_writable_mtx);
 }
 
 static void writable_fp_unregister(FILE *fp) {
-    if (!fp || g_writable_fp_count <= 0) return;
+    if (!fp || __atomic_load_n(&g_writable_fp_count, __ATOMIC_ACQUIRE) <= 0) return;
+    mutexLock(&g_writable_mtx);
     for (int i = 0; i < MAX_WRITABLE_FPS; ++i) {
         if (g_writable_fps[i] == fp) {
             g_writable_fps[i] = NULL;
-            g_writable_fp_count--;
-            return;
+            __atomic_sub_fetch(&g_writable_fp_count, 1, __ATOMIC_RELEASE);
+            break;
         }
     }
+    mutexUnlock(&g_writable_mtx);
 }
 
 static int writable_fp_contains(FILE *fp) {
-    if (!fp || g_writable_fp_count <= 0) return 0;
+    if (!fp || __atomic_load_n(&g_writable_fp_count, __ATOMIC_ACQUIRE) <= 0) return 0;
+    int found = 0;
+    mutexLock(&g_writable_mtx);
     for (int i = 0; i < MAX_WRITABLE_FPS; ++i) {
-        if (g_writable_fps[i] == fp) return 1;
+        if (g_writable_fps[i] == fp) {
+            found = 1;
+            break;
+        }
     }
-    return 0;
+    mutexUnlock(&g_writable_mtx);
+    return found;
 }
 
 static void *open_native_mode_fast(const char *path, int mode, int known_state, int known_exists, int known_is_dir) {
