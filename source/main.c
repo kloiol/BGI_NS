@@ -635,17 +635,16 @@ static int run_game_session(SDL_Renderer *ren,
     SwitchHost *host = (SwitchHost *)calloc(1, sizeof(*host));
     OpenBGI_Frame_t *frame = (OpenBGI_Frame_t *)calloc(1, sizeof(*frame));
     OpenBGI_Request_t *req = (OpenBGI_Request_t *)calloc(1, sizeof(*req));
-    uint32_t *blur_src = (uint32_t *)calloc((size_t)BLUR_W * (size_t)BLUR_H, sizeof(uint32_t));
-    uint32_t *blur_tmp = (uint32_t *)calloc((size_t)BLUR_W * (size_t)BLUR_H, sizeof(uint32_t));
-    uint32_t *blur_dst = (uint32_t *)calloc((size_t)BLUR_W * (size_t)BLUR_H, sizeof(uint32_t));
+    uint32_t *blur_src = NULL;
+    uint32_t *blur_tmp = NULL;
+    uint32_t *blur_dst = NULL;
     PerfTracker *perf = (PerfTracker *)calloc(1, sizeof(*perf));
     CpuBoostCtrl boost_ctrl = { 0, 0 };
 
-    if (!host || !frame || !req || !blur_src || !blur_tmp || !blur_dst || !perf) {
+    if (!host || !frame || !req || !perf) {
         snprintf(err_out, err_out_size, "OUT OF MEMORY STARTING ENGINE.");
         host_log_printf("ERROR: Out of memory allocating session structs");
-        free(host); free(frame); free(req);
-        free(blur_src); free(blur_tmp); free(blur_dst); free(perf);
+        free(host); free(frame); free(req); free(perf);
         return 0;
     }
 
@@ -756,9 +755,14 @@ static int run_game_session(SDL_Renderer *ren,
     } else {
         if (blur_rt_a) { SDL_DestroyTexture(blur_rt_a); blur_rt_a = NULL; }
         if (blur_rt_b) { SDL_DestroyTexture(blur_rt_b); blur_rt_b = NULL; }
-        blur_cpu_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
-                                         SDL_TEXTUREACCESS_STREAMING, BLUR_W, BLUR_H);
-        if (blur_cpu_tex) SDL_SetTextureScaleMode(blur_cpu_tex, SDL_ScaleModeLinear);
+        blur_src = (uint32_t *)calloc((size_t)BLUR_W * (size_t)BLUR_H, sizeof(uint32_t));
+        blur_tmp = (uint32_t *)calloc((size_t)BLUR_W * (size_t)BLUR_H, sizeof(uint32_t));
+        blur_dst = (uint32_t *)calloc((size_t)BLUR_W * (size_t)BLUR_H, sizeof(uint32_t));
+        if (blur_src && blur_tmp && blur_dst) {
+            blur_cpu_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+                                             SDL_TEXTUREACCESS_STREAMING, BLUR_W, BLUR_H);
+            if (blur_cpu_tex) SDL_SetTextureScaleMode(blur_cpu_tex, SDL_ScaleModeLinear);
+        }
     }
 
     SDL_Rect game_dst = { 0, 0, SCREEN_W, SCREEN_H };
@@ -871,7 +875,13 @@ static int run_game_session(SDL_Renderer *ren,
                 if (host_perf_ns(NULL, &cur_ns) && (cur_ns - pass_start_ns) >= 11500000LL) {
                     break;
                 }
-                svcSleepThread(250000LL); /* 0.25 ms cooperative yield, as OS_IdleSleep does */
+                /* Let the first 6 non-presenting VM burst passes run immediately without
+                 * adding artificial 0.25 ms sleep latency; yield gently afterwards. */
+                if (sub >= 6) {
+                    svcSleepThread(150000LL);
+                } else if (sub == 3) {
+                    svcSleepThread(0LL);
+                }
             }
 
             if (rf != OPENBGI_RUNNING) {

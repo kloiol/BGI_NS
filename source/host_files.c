@@ -359,6 +359,40 @@ static int resolve_game_path(const HostFilesCtx *ctx, const char *gpath, char *o
     return resolve_game_path_ex(ctx, gpath, out, cap, NULL, NULL);
 }
 
+#define MAX_WRITABLE_FPS 32
+static FILE *g_writable_fps[MAX_WRITABLE_FPS];
+static int g_writable_fp_count = 0;
+
+static void writable_fp_register(FILE *fp) {
+    if (!fp) return;
+    for (int i = 0; i < MAX_WRITABLE_FPS; ++i) {
+        if (g_writable_fps[i] == NULL) {
+            g_writable_fps[i] = fp;
+            g_writable_fp_count++;
+            return;
+        }
+    }
+}
+
+static void writable_fp_unregister(FILE *fp) {
+    if (!fp || g_writable_fp_count <= 0) return;
+    for (int i = 0; i < MAX_WRITABLE_FPS; ++i) {
+        if (g_writable_fps[i] == fp) {
+            g_writable_fps[i] = NULL;
+            g_writable_fp_count--;
+            return;
+        }
+    }
+}
+
+static int writable_fp_contains(FILE *fp) {
+    if (!fp || g_writable_fp_count <= 0) return 0;
+    for (int i = 0; i < MAX_WRITABLE_FPS; ++i) {
+        if (g_writable_fps[i] == fp) return 1;
+    }
+    return 0;
+}
+
 static void *open_native_mode_fast(const char *path, int mode, int known_state, int known_exists, int known_is_dir) {
     if (!path) return NULL;
     int existed = known_exists;
@@ -390,6 +424,9 @@ static void *open_native_mode_fast(const char *path, int mode, int known_state, 
     }
     if (f) {
         (void)setvbuf(f, NULL, _IOFBF, 131072);
+        if (mode != OPENBGI_OPEN_READ) {
+            writable_fp_register(f);
+        }
     }
     return f;
 }
@@ -409,7 +446,11 @@ static void *fs_open(void *user, const char *path, int mode) {
 
 static void fs_close(void *user, void *f) {
     (void)user;
-    if (f) fclose((FILE *)f);
+    if (f) {
+        FILE *fp = (FILE *)f;
+        writable_fp_unregister(fp);
+        fclose(fp);
+    }
 }
 
 static uint32_t fs_read(void *user, void *f, void *buf, uint32_t n) {
@@ -434,7 +475,11 @@ static uint64_t fs_length(void *user, void *f) {
     (void)user;
     if (!f) return 0;
     FILE *fp = (FILE *)f;
-    (void)fflush(fp);
+    /* Only flush writable streams; calling fflush() on read-only newlib FILE*
+     * discards the 128 KB stdio read-ahead buffer and issues an extra lseek(). */
+    if (writable_fp_contains(fp)) {
+        (void)fflush(fp);
+    }
     struct stat st;
     if (fstat(fileno(fp), &st) == 0 && st.st_size >= 0) {
         return (uint64_t)st.st_size;
