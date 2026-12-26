@@ -1,35 +1,28 @@
-# OpenBGI Switch (Starter Host Repository)
+# OpenBGI Switch (V3)
 
-Minimal C99 Nintendo Switch homebrew (`.nro`) host starter for [Cytlan/openbgi](https://github.com/Cytlan/openbgi), built with `devkitA64`, `libnx`, and `switch-sdl2`.
+Native Nintendo Switch (`.nro`) host wired directly to [Cytlan/openbgi](https://github.com/Cytlan/openbgi) v1.0 (`include/openbgi.h`) using `devkitA64`, `libnx`, `switch-sdl2`, and `switch-freetype`.
 
-## Quick Start on GitHub Actions
+## Building on GitHub Actions
 
-1. Extract this archive and push the contents to a new GitHub repository (or upload them via GitHub's web UI).
-2. Open the **Actions** tab and run **Build Switch NRO** (it also runs automatically on pushes to `main`).
-3. Download the `openbgi-switch-nro` artifact and copy `openbgi-switch.nro` to `sdmc:/switch/openbgi/` on your Atmosphere Switch.
-4. Launch via **Title Override** (hold `R` while opening an installed title) for Full RAM mode.
+1. Extract `openbgi-switch-V3.zip` and push its contents to your GitHub repository.
+2. Run **Build Switch NRO** in the **Actions** tab (it runs automatically on pushes to `main`).
+3. The workflow clones `Cytlan/openbgi`, cross-compiles `libopenbgi-arm64.a` with `aarch64-none-elf-gcc` (embedding BIZ UD Gothic/Mincho Japanese fonts and `stb_vorbis`), and links `openbgi-switch.nro`.
+4. Download the `openbgi-switch-V3-nro` artifact.
 
-Out of the box (`OPENBGI_WIRED=0`), the `.nro` boots into a live input-test surface so you can verify SDL2 rendering, Joy-Con virtual cursor, and multi-touch gestures immediately (`+` exits back to hbmenu).
+## Running an Owned BGI Visual Novel on Atmosphere
 
-## Wiring OpenBGI (`include/openbgi.h`)
+1. Copy `openbgi-switch.nro` to `sdmc:/switch/openbgi/openbgi-switch.nro`.
+2. Copy your owned BGI visual novel folder (or a `.zip` / `.iso` under 4 GB on FAT32) into:
+   `sdmc:/switch/openbgi/games/<YourGame>/`
+3. Launch hbmenu in **Full RAM mode (Title Override: hold `R` while opening an installed title)** — do not use Album applet mode for real games.
+4. Start `openbgi-switch.nro`. It automatically boots the first game found in `sdmc:/switch/openbgi/games/`.
 
-1. Add OpenBGI as a submodule (optional—CI also clones it automatically if absent):
-   ```bash
-   git submodule add https://github.com/Cytlan/openbgi.git external/openbgi
-   ```
-2. Cross-compile `libopenbgi.a` with `aarch64-none-elf-gcc` (see `external/openbgi/docs/dev/building.md` and `docs/dev/embedding.md`).
-3. Fill in the `TODO` hooks in `source/openbgi_adapter.c` using the exact symbols from `external/openbgi/include/openbgi.h`.
-4. Trigger **Build Switch NRO** with `openbgi_wired=true` (and optionally `enable_ffmovie=true` for cutscenes).
+## Controls (via OpenBGI's Native Pad & Touch Engine)
 
-## Controls
-
-| Input | Action |
-| :--- | :--- |
-| `A` / Single-finger tap | Left click (advance / confirm) |
-| `B` / Two-finger tap | Right click (menu / cancel) |
-| `X` | Hide / toggle UI |
-| `Y` | Auto-read toggle |
-| `R` (hold) | Skip (`Ctrl`) |
-| `L` / D-Pad / Right stick / Two-finger vertical drag | Backlog / mouse wheel scroll |
-| Left stick | Virtual cursor (auto-hides after 3 s or on touch) |
-| `+` | Host menu (exits in starter mode) |
+- **`A` / Single-finger tap:** Confirm / advance text
+- **`B` / Two-finger tap / Long press:** Cancel / game menu
+- **`X`:** OpenBGI built-in on-screen keyboard (when text input is active)
+- **`ZR` (hold):** Fast skip
+- **`L` / `R` / Right stick / Two-finger drag / Swipe:** Backlog / forward scroll
+- **Left stick / D-Pad:** Move virtual pointer / focus clickable targets
+- **`L + R + Plus`:** Cleanly close game and return to hbmenu
