@@ -1,0 +1,120 @@
+name: Build Switch NRO
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-switch:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITA64: /opt/devkitpro/devkitA64
+      PORTLIBS: /opt/devkitpro/portlibs/switch
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Fetch OpenBGI source if not present as submodule
+        run: |
+          if [ ! -f external/openbgi/include/openbgi.h ]; then
+            mkdir -p external
+            git clone --depth 1 https://github.com/Cytlan/openbgi.git external/openbgi
+          fi
+
+      - name: Patch OpenBGI with 1.644 profile and Switch P0-P2 optimizations
+        run: python3 scripts/patch_openbgi_1644.py external/openbgi
+
+      - name: Ensure Switch portlibs (SDL2, FreeType, libvorbis/libogg)
+        run: |
+          source /opt/devkitpro/switchvars.sh
+          if ! aarch64-none-elf-pkg-config --exists vorbisfile 2>/dev/null; then
+            (dkp-pacman -Sy --noconfirm --needed switch-libvorbis switch-libogg || \
+             pacman -Sy --noconfirm --needed switch-libvorbis switch-libogg || true)
+          fi
+          echo "SDL2:       $(aarch64-none-elf-pkg-config --modversion sdl2)"
+          echo "FreeType:   $(aarch64-none-elf-pkg-config --modversion freetype2)"
+          echo "VorbisFile: $(aarch64-none-elf-pkg-config --modversion vorbisfile 2>/dev/null || echo 'fallback to -O3 stb_vorbis')"
+
+      - name: Cross-compile libopenbgi-arm64.a
+        run: |
+          source /opt/devkitpro/switchvars.sh
+          if aarch64-none-elf-pkg-config --exists vorbisfile 2>/dev/null; then
+            VORBIS_MODE=auto
+          else
+            VORBIS_MODE=stb
+          fi
+          echo "Selected VORBIS=${VORBIS_MODE}"
+          make -C external/openbgi -j"$(nproc)" \
+            PLATFORM=posix ARCH=arm64 CROSS=aarch64-none-elf- \
+            PKG_CONFIG=aarch64-none-elf-pkg-config PKG_STATIC=--static \
+            VORBIS="${VORBIS_MODE}" MOVIES=none LAUNCHER=0 TOOLS=0 GL=0 ICON= \
+            OPT="-O3 -fomit-frame-pointer -ftree-vectorize -ffunction-sections -fdata-sections -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE" \
+            bin/linux/libopenbgi-arm64.a
+          if aarch64-none-elf-nm external/openbgi/bin/linux/libopenbgi-arm64.a | grep -qE 'stb_vorbis_open_memory|ov_open_callbacks'; then
+            echo "Verified Vorbis decoder symbols present in libopenbgi-arm64.a"
+          else
+            echo "ERROR: No Vorbis decoder symbols found in libopenbgi-arm64.a!"
+            exit 1
+          fi
+
+      - name: Build Switch .nro
+        run: |
+          source /opt/devkitpro/switchvars.sh
+          make -j"$(nproc)"
+
+      - name: Stage release bundle
+        run: |
+          mkdir -p dist/switch/openbgi/games
+          mkdir -p dist/switch/openbgi/data
+          cp *.nro dist/switch/openbgi/
+
+      - name: Upload .nro artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbgi-switch-V17-nro
+          path: dist/switch/openbgi/*.nro
+          if-no-files-found: error
+
+      - name: Prepare GitHub Release metadata
+        id: release_meta
+        if: github.event_name != 'pull_request'
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            APP_VER="$(awk -F':=' '/^APP_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Makefile)"
+            APP_VER="${APP_VER:-0.17.0}"
+            TAG="v${APP_VER}-run${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=OpenBGI Switch ${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish .nro to GitHub Releases
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.title }}
+          generate_release_notes: true
+          files: dist/switch/openbgi/*.nro
