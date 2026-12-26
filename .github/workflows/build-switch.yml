@@ -59,18 +59,18 @@ jobs:
       - name: Cross-compile libopenbgi-arm64.a
         run: |
           source /opt/devkitpro/switchvars.sh
+          if aarch64-none-elf-pkg-config --exists vorbisfile 2>/dev/null; then
+            VORBIS_BACKEND="vorbisfile"
+          else
+            VORBIS_BACKEND="stb"
+          fi
+          echo "Using OpenBGI Vorbis backend: ${VORBIS_BACKEND}"
           make -C external/openbgi -j"$(nproc)" \
             PLATFORM=posix ARCH=arm64 CROSS=aarch64-none-elf- \
             PKG_CONFIG=aarch64-none-elf-pkg-config PKG_STATIC=--static \
-            VORBIS=stb MOVIES=none LAUNCHER=0 TOOLS=0 GL=0 ICON= \
+            VORBIS="${VORBIS_BACKEND}" MOVIES=none LAUNCHER=0 TOOLS=0 GL=0 ICON= \
             OPT="-O3 -Wno-maybe-uninitialized -fomit-frame-pointer -ftree-vectorize -ffunction-sections -fdata-sections -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE" \
             bin/linux/libopenbgi-arm64.a
-          if aarch64-none-elf-ar t external/openbgi/bin/linux/libopenbgi-arm64.a | grep -q 'stb_vorbis\.o'; then
-            echo "Verified stb_vorbis.o is archived in libopenbgi-arm64.a"
-          else
-            echo "ERROR: stb_vorbis.o not found in libopenbgi-arm64.a!"
-            exit 1
-          fi
 
       - name: Build Switch .nro
         run: |
@@ -86,7 +86,7 @@ jobs:
       - name: Upload .nro artifact
         uses: actions/upload-artifact@v4
         with:
-          name: openbgi-switch-V22-nro
+          name: openbgi-switch-V23-nro
           path: dist/switch/openbgi/*.nro
           if-no-files-found: error
 
@@ -98,7 +98,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           else
             APP_VER="$(awk -F':=' '/^APP_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Makefile)"
-            APP_VER="${APP_VER:-0.22.0}"
+            APP_VER="${APP_VER:-0.23.0}"
             TAG="v${APP_VER}-run${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
