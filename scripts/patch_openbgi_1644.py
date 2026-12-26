@@ -1335,15 +1335,29 @@ def patch_sound_streaming(root: Path) -> None:
             "\t\tv->ringFrames = v->rate * WM_RING_SECONDS;"
         )
         new_va = (
-            "\t/* V21 Voice_Attach trace */\n"
+            "\t/* V23 Voice_Attach trace (with decoded sample peak & voice gain) */\n"
             "\t{\n"
             "\t\tstatic uint32_t s_vaLog = 0;\n"
             "\t\tif(s_vaLog < 30u)\n"
             "\t\t{\n"
+            "\t\t\tconst int16_t* smp = WmStream_Samples(s);\n"
+            "\t\t\tuint32_t nf = WmStream_Frames(s);\n"
+            "\t\t\tint spk = 0;\n"
+            "\t\t\tif(smp && nf > 0)\n"
+            "\t\t\t{\n"
+            "\t\t\t\tuint32_t lim = nf * v->channels;\n"
+            "\t\t\t\tuint32_t step = lim > 8192u ? (lim / 4096u) : 1u;\n"
+            "\t\t\t\tuint32_t k;\n"
+            "\t\t\t\tfor(k = 0; k < lim; k += step)\n"
+            "\t\t\t\t{\n"
+            "\t\t\t\t\tint val = smp[k] < 0 ? -smp[k] : smp[k];\n"
+            "\t\t\t\t\tif(val > spk) spk = val;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
             "\t\t\ts_vaLog++;\n"
-            "\t\t\tfprintf(stderr, \"openbgi-snd: Voice_Attach #%u isBgm=%d rate=%u ch=%u samples=%p frames=%u\\n\",\n"
+            "\t\t\tfprintf(stderr, \"openbgi-snd: Voice_Attach #%u isBgm=%d rate=%u ch=%u frames=%u smpPeak=%d gainL=%.4f gainR=%.4f\\n\",\n"
             "\t\t\t\t(unsigned)s_vaLog, v->isBgm, (unsigned)v->rate, (unsigned)v->channels,\n"
-            "\t\t\t\t(const void*)WmStream_Samples(s), (unsigned)WmStream_Frames(s));\n"
+            "\t\t\t\t(unsigned)nf, spk, v->gainL, v->gainR);\n"
             "\t\t}\n"
             "\t}\n" + old_va
         )
@@ -1376,6 +1390,35 @@ def patch_sound_streaming(root: Path) -> None:
         if old_vp not in vc_s:
             raise RuntimeError("Voice_Pump decode block not found in voice.c")
         vc_s = vc_s.replace(old_vp, new_vp, 1)
+    if "/* V23 Voice_Mix trace */" not in vc_s:
+        old_vm = (
+            "\tif(!v->playing || !v->stream)\n"
+            "\t\treturn;\n"
+            "\tif(v->isBgm)\n"
+            "\t\tVoice_Pump(o, v);"
+        )
+        new_vm = (
+            old_vm + "\n"
+            "\t/* V23 Voice_Mix trace */\n"
+            "\t{\n"
+            "\t\tstatic uint32_t s_vmTicks = 0;\n"
+            "\t\tstatic uint32_t s_vmLogs = 0;\n"
+            "\t\ts_vmTicks++;\n"
+            "\t\tif(s_vmLogs < 30u && (s_vmTicks <= 8u || (s_vmTicks % 60u) == 0u || (!v->isBgm && v->pos == 0)))\n"
+            "\t\t{\n"
+            "\t\t\tint16_t tl = 0, tr = 0;\n"
+            "\t\t\tuint32_t tidx = v->isBgm ? 0u : v->pos;\n"
+            "\t\t\tVoice_Frame(v, tidx, &tl, &tr);\n"
+            "\t\t\ts_vmLogs++;\n"
+            "\t\t\tfprintf(stderr, \"openbgi-snd: Voice_Mix #%u isBgm=%d pos=%u ring=%u/%u gainL=%.4f gainR=%.4f s0=(%d,%d)\\n\",\n"
+            "\t\t\t\t(unsigned)s_vmLogs, v->isBgm, (unsigned)v->pos, (unsigned)v->ringCount, (unsigned)v->ringFrames,\n"
+            "\t\t\t\tv->gainL, v->gainR, (int)tl, (int)tr);\n"
+            "\t\t}\n"
+            "\t}"
+        )
+        if old_vm not in vc_s:
+            raise RuntimeError("Voice_Mix entry block not found in voice.c")
+        vc_s = vc_s.replace(old_vm, new_vm, 1)
     vc_p.write_text(vc_s, encoding="utf-8")
 
 
