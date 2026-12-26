@@ -29,41 +29,114 @@ def patch_version_c(root: Path) -> None:
     p.write_text(s, encoding="utf-8")
 
 
+def _find_opfam_indices(root: Path) -> tuple[int | None, int | None]:
+    """Parse OPFAM_* enum from OpenBGI sources to get exact indices for 0x91 and 0x92."""
+    for path in list((root / "src").rglob("*.h")) + list((root / "src").rglob("*.c")):
+        try:
+            txt = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "OPFAM_91" not in txt:
+            continue
+        # Find enum block containing OPFAM_91
+        for m in re.finditer(r"enum[^{]*\{([^}]*OPFAM_91[^}]*)\}", txt, flags=re.DOTALL):
+            body = re.sub(r"//[^\n]*", "", m.group(1))
+            body = re.sub(r"/\*.*?\*/", "", body, flags=re.DOTALL)
+            idx = 0
+            idx_91 = None
+            idx_92 = None
+            for item in body.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                if "=" in item:
+                    name, val_s = [x.strip() for x in item.split("=", 1)]
+                    try:
+                        idx = int(val_s, 0)
+                    except ValueError:
+                        pass
+                else:
+                    name = item
+                if name == "OPFAM_91":
+                    idx_91 = idx
+                elif name == "OPFAM_92":
+                    idx_92 = idx
+                idx += 1
+            if idx_91 is not None:
+                return idx_91, idx_92
+    return None, None
+
+
 def patch_opset_c(root: Path) -> None:
     p = root / "src/vm/opset.c"
     s = p.read_text(encoding="utf-8")
     if "0x1ffffff" in s:
         return
 
+    enum_91, enum_92 = _find_opfam_indices(root)
+    print(f"patch_opset_c: parsed enum indices OPFAM_91={enum_91}, OPFAM_92={enum_92}")
+
+    # First pass: collect all hex values per family block inside kOpSet so we can
+    # verify OPFAM_91 by fingerprint (op 0x00 and 0x09 introduced at GEN_1_653: bit17=0, bit18=1).
     lines = s.splitlines(keepends=True)
     in_kops = False
     brace_depth = 0
-    family_idx = -1
-    op_idx = 0
+    families_vals: list[list[int]] = []
+    cur_vals: list[int] = []
+    for line in lines:
+        if "const uint32_t kOpSet" in line:
+            in_kops = True
+        if in_kops:
+            if "{" in line and "}" not in line:
+                brace_depth += 1
+                if brace_depth == 2:
+                    cur_vals = []
+            elif "}" in line and "{" not in line:
+                brace_depth -= 1
+                if brace_depth == 1:
+                    families_vals.append(cur_vals)
+                elif brace_depth == 0:
+                    in_kops = False
+            elif brace_depth == 2 and "0x" in line:
+                for hx in re.findall(r"0x[0-9a-fA-F]+", line):
+                    cur_vals.append(int(hx, 16))
+
+    fp_91 = None
+    for fidx, vals in enumerate(families_vals):
+        if len(vals) >= 16:
+            v00 = vals[0x00]
+            v09 = vals[0x09]
+            if (((v00 >> 17) & 1) == 0 and ((v00 >> 18) & 1) == 1 and
+                ((v09 >> 17) & 1) == 0 and ((v09 >> 18) & 1) == 1):
+                fp_91 = fidx
+                break
+
+    idx_91 = enum_91 if enum_91 is not None else fp_91
+    if idx_91 is None:
+        raise RuntimeError(f"Could not determine OPFAM_91 index in opset.c (families={len(families_vals)})")
+    if fp_91 is not None and idx_91 != fp_91:
+        print(f"patch_opset_c: WARNING enum_91={enum_91} != fp_91={fp_91}, using fp_91={fp_91}")
+        idx_91 = fp_91
+
+    idx_92 = enum_92 if enum_92 is not None else (idx_91 + 1)
+    print(f"patch_opset_c: resolved idx_91={idx_91}, idx_92={idx_92} out of {len(families_vals)} families")
 
     op91_add = {0x00, 0x03, 0x06, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
                 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7}
     op92_add = {0x1B}
 
-    out = []
-    cur_family = ""
+    in_kops = False
+    brace_depth = 0
+    family_idx = -1
+    op_idx = 0
     patched_91 = 0
     patched_92 = 0
+    out = []
 
     for line in lines:
         if "const uint32_t kOpSet" in line:
             in_kops = True
         if in_kops:
-            low_line = line.lower()
-            if ("opfam_91" in low_line) or ("//" in low_line and ("91" in low_line or "gfx1" in low_line)):
-                cur_family = "91"
-            elif ("opfam_92" in low_line) or ("//" in low_line and ("92" in low_line or "gfx2" in low_line)):
-                cur_family = "92"
-            elif ("opfam_90" in low_line) or ("opfam_80" in low_line) or ("opfam_a0" in low_line) or (
-                "//" in low_line and any(k in low_line for k in ("90", "80", "a0", "main", "sys", "snd", "ext", "gfx0"))
-            ):
-                cur_family = "other"
-
             if "{" in line and "}" not in line:
                 brace_depth += 1
                 if brace_depth == 2:
@@ -71,14 +144,12 @@ def patch_opset_c(root: Path) -> None:
                     op_idx = 0
             elif "}" in line and "{" not in line:
                 brace_depth -= 1
-                if brace_depth == 1:
-                    cur_family = ""
-                elif brace_depth == 0:
+                if brace_depth == 0:
                     in_kops = False
 
             if brace_depth == 2 and "0x" in line:
-                is_91 = (cur_family == "91") or (cur_family == "" and family_idx == 2)
-                is_92 = (cur_family == "92") or (cur_family == "" and family_idx == 3)
+                is_91 = (family_idx == idx_91)
+                is_92 = (family_idx == idx_92)
 
                 def repl(m: re.Match) -> str:
                     nonlocal op_idx, patched_91, patched_92
@@ -91,7 +162,6 @@ def patch_opset_c(root: Path) -> None:
                         patched_91 += 1
                     new_val = low | bit18 | high
                     if is_92 and op_idx in op92_add:
-                        # Mark 92 1B (AlphaDilate) supported for GEN_1_640 (bit 17) through GEN_LAST
                         for b in range(17, 25):
                             new_val |= (1 << b)
                         patched_92 += 1
@@ -101,13 +171,16 @@ def patch_opset_c(root: Path) -> None:
                 line = re.sub(r"0x[0-9a-fA-F]+", repl, line)
         out.append(line)
 
+    if patched_91 != len(op91_add):
+        raise RuntimeError(f"Expected to patch {len(op91_add)} OPFAM_91 entries, patched {patched_91}")
+
     text = "".join(out)
     if '"1.644"' not in text:
         if '"1.640",' not in text:
             raise RuntimeError('"1.640" not found in kGenNames in opset.c')
         text = text.replace('"1.640",', '"1.640", "1.644",', 1)
     p.write_text(text, encoding="utf-8")
-    print(f"patch_opset_c: patched_91={patched_91}, patched_92={patched_92}, families={family_idx + 1}")
+    print(f"patch_opset_c: OK patched_91={patched_91}, patched_92={patched_92}")
 
 
 def patch_detect_c(root: Path) -> None:
@@ -213,6 +286,16 @@ def patch_ops_gfx1_c(root: Path) -> None:
     if old_09 not in s:
         raise RuntimeError("0x09 entry not found in Vm_Optable91Init")
     s = s.replace(old_09, new_09, 1)
+
+    # Also lower any other op91_add entries still gated at GEN_1_653 to GEN_1_644
+    op91_sync = {0x00, 0x03, 0x06, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+                 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7}
+    def lower_653(m: re.Match) -> str:
+        op = int(m.group(1), 16)
+        if op in op91_sync:
+            return m.group(0).replace("GEN_1_653", "GEN_1_644")
+        return m.group(0)
+    s = re.sub(r"\{(0x[0-9a-fA-F]+),\s*Opcode_Gfx1_[A-Za-z0-9_]+,\s*GEN_1_653,\s*GEN_LAST\},", lower_653, s)
 
     p.write_text(s, encoding="utf-8")
 
