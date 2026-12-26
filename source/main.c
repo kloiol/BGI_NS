@@ -168,12 +168,31 @@ static int clampi(int v, int lo, int hi) {
  * Returns 1 if the game ran and exited normally, or 0 if it failed to start
  * (with an explanatory message written to err_out).
  */
+static void read_extra_flags(const char *game_path, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!game_path || game_path[0] == '\0') return;
+    char flag_path[1200];
+    snprintf(flag_path, sizeof(flag_path), "%s/openbgi_flags.txt", game_path);
+    FILE *fp = fopen(flag_path, "rb");
+    if (!fp) return;
+    if (fgets(out, (int)cap, fp) != NULL) {
+        size_t len = strlen(out);
+        while (len > 0 && (out[len - 1] == '\r' || out[len - 1] == '\n' ||
+                           out[len - 1] == ' '  || out[len - 1] == '\t')) {
+            out[--len] = '\0';
+        }
+    }
+    fclose(fp);
+}
+
 static int run_game_session(SDL_Renderer *ren,
                             SDL_GameController **pad_io,
                             SDL_JoystickID *pad_id_io,
                             const char *nro_dir,
                             const char *data_dir,
                             const char *game_path,
+                            const char *engine_profile,
                             char *err_out,
                             size_t err_out_size) {
     if (err_out && err_out_size > 0) err_out[0] = '\0';
@@ -246,8 +265,24 @@ static int run_game_session(SDL_Renderer *ren,
     frame->size = (uint32_t)sizeof(*frame);
     req->size = (uint32_t)sizeof(*req);
 
-    char cmd_line[1200];
-    snprintf(cmd_line, sizeof(cmd_line), "\"%s\"", game_path);
+    char extra_flags[256];
+    read_extra_flags(game_path, extra_flags, sizeof(extra_flags));
+
+    char cmd_line[1536];
+    int use_eng = (engine_profile && engine_profile[0] != '\0' &&
+                   strcmp(engine_profile, "AUTO") != 0);
+    if (use_eng && extra_flags[0] != '\0') {
+        snprintf(cmd_line, sizeof(cmd_line), "--engine=%s %s \"%s\"",
+                 engine_profile, extra_flags, game_path);
+    } else if (use_eng) {
+        snprintf(cmd_line, sizeof(cmd_line), "--engine=%s \"%s\"",
+                 engine_profile, game_path);
+    } else if (extra_flags[0] != '\0') {
+        snprintf(cmd_line, sizeof(cmd_line), "%s \"%s\"",
+                 extra_flags, game_path);
+    } else {
+        snprintf(cmd_line, sizeof(cmd_line), "\"%s\"", game_path);
+    }
     host_log_printf("Game session: OpenBGI_Start(%s)...", cmd_line);
     int start_rc = OpenBGI_Start(host->engine, cmd_line);
     host_log_printf("OpenBGI_Start returned %d (OPENBGI_RUNNING=%d)", start_rc, OPENBGI_RUNNING);
@@ -444,12 +479,15 @@ int main(int argc, char **argv) {
 
     char status_banner[256];
     status_banner[0] = '\0';
+    char engine_profile[32];
+    snprintf(engine_profile, sizeof(engine_profile), "AUTO");
 
     while (appletMainLoop()) {
         char selected_game[1024];
         HostMenuAction act = host_menu_run(
             ren, &pad, &pad_id, games_dir, is_full_ram,
-            status_banner, selected_game, sizeof(selected_game));
+            status_banner, engine_profile, sizeof(engine_profile),
+            selected_game, sizeof(selected_game));
 
         if (act != HOST_MENU_LAUNCH || selected_game[0] == '\0') {
             break;
@@ -458,7 +496,7 @@ int main(int argc, char **argv) {
         status_banner[0] = '\0';
         (void)run_game_session(
             ren, &pad, &pad_id, nro_dir, data_dir, selected_game,
-            status_banner, sizeof(status_banner));
+            engine_profile, status_banner, sizeof(status_banner));
     }
 
     host_log_printf("Final teardown...");

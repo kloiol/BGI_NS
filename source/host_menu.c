@@ -240,12 +240,19 @@ static void try_open_pad(SDL_GameController **pad_io, SDL_JoystickID *pad_id_io)
     }
 }
 
+static const char *const ENGINE_PROFILES[] = {
+    "AUTO", "1.644", "1.640", "1.653", "1.680", "1.616", "1.599", "1.58"
+};
+#define ENGINE_PROFILE_COUNT ((int)(sizeof(ENGINE_PROFILES) / sizeof(ENGINE_PROFILES[0])))
+
 HostMenuAction host_menu_run(SDL_Renderer *ren,
                              SDL_GameController **pad_io,
                              SDL_JoystickID *pad_id_io,
                              const char *games_dir,
                              int is_full_ram,
                              const char *status_banner,
+                             char *engine_profile_io,
+                             size_t engine_profile_size,
                              char *out_game_path,
                              size_t out_game_path_size) {
     if (out_game_path && out_game_path_size > 0) {
@@ -263,6 +270,16 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
     int game_count = host_files_list_games(games_dir, games, MAX_GAMES);
     host_log_printf("Menu loaded %d game(s) from '%s'", game_count, games_dir);
 
+    int eng_idx = 0;
+    if (engine_profile_io && engine_profile_io[0] != '\0') {
+        for (int i = 0; i < ENGINE_PROFILE_COUNT; ++i) {
+            if (strcmp(engine_profile_io, ENGINE_PROFILES[i]) == 0) {
+                eng_idx = i;
+                break;
+            }
+        }
+    }
+
     int selected = 0;
     int scroll = 0;
     char info_msg[256];
@@ -272,17 +289,18 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
     }
 
     /* Layout constants */
-    const int list_x = 64;
+    const int list_x = 48;
     const int list_y = 148;
-    const int list_w = MENU_W - 128;
+    const int list_w = MENU_W - 96;
     const int row_h = 68;
     const int row_gap = 10;
 
-    const SDL_Rect btn_launch  = {  64, 636, 250, 56 };
-    const SDL_Rect btn_refresh = { 334, 636, 220, 56 };
-    const SDL_Rect btn_prev    = { 574, 636, 170, 56 };
-    const SDL_Rect btn_next    = { 764, 636, 170, 56 };
-    const SDL_Rect btn_exit    = { 996, 636, 220, 56 };
+    const SDL_Rect btn_launch  = {   48, 636, 190, 56 };
+    const SDL_Rect btn_engine  = {  254, 636, 230, 56 };
+    const SDL_Rect btn_refresh = {  500, 636, 180, 56 };
+    const SDL_Rect btn_prev    = {  696, 636, 130, 56 };
+    const SDL_Rect btn_next    = {  842, 636, 130, 56 };
+    const SDL_Rect btn_exit    = { 1052, 636, 180, 56 };
 
     /* Touch tracking */
     bool touch_active = false;
@@ -346,6 +364,11 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
                         snprintf(info_msg, sizeof(info_msg), "Refreshed: found %d game(s).", game_count);
                         host_log_printf("Menu refreshed (Switch X): %d game(s)", game_count);
                         break;
+                    case SDL_CONTROLLER_BUTTON_X:
+                        eng_idx = (eng_idx + 1) % ENGINE_PROFILE_COUNT;
+                        snprintf(info_msg, sizeof(info_msg), "Engine profile set to: %s", ENGINE_PROFILES[eng_idx]);
+                        host_log_printf("Menu engine cycled (Switch Y): %s", ENGINE_PROFILES[eng_idx]);
+                        break;
                     case SDL_CONTROLLER_BUTTON_A:
                     case SDL_CONTROLLER_BUTTON_START:
                         host_log_printf("Menu exit pressed (sdl_btn=%d)", (int)ev.cbutton.button);
@@ -387,6 +410,10 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
                             host_log_printf("Menu EXIT tapped");
                             result = HOST_MENU_EXIT;
                             done = true;
+                        } else if (point_in_rect(tx, ty, btn_engine)) {
+                            eng_idx = (eng_idx + 1) % ENGINE_PROFILE_COUNT;
+                            snprintf(info_msg, sizeof(info_msg), "Engine profile set to: %s", ENGINE_PROFILES[eng_idx]);
+                            host_log_printf("Menu ENGINE tapped: %s", ENGINE_PROFILES[eng_idx]);
                         } else if (point_in_rect(tx, ty, btn_refresh)) {
                             game_count = host_files_list_games(games_dir, games, MAX_GAMES);
                             selected = 0;
@@ -548,14 +575,17 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
             } else {
                 char hint[128];
                 snprintf(hint, sizeof(hint),
-                         "TAP A GAME TO START  |  GAME %d OF %d  |  PAD: A=PLAY  X=REFRESH  B=EXIT",
+                         "TAP GAME TO PLAY | %d/%d | PAD: A=PLAY  Y=ENGINE  X=REFRESH  B=EXIT",
                          selected + 1, game_count);
                 draw_text(ren, 64, 608, 2, 148, 163, 184, hint, 74);
             }
         }
 
         /* Bottom touch buttons */
+        char eng_label[48];
+        snprintf(eng_label, sizeof(eng_label), "ENG:%s", ENGINE_PROFILES[eng_idx]);
         draw_button(ren, btn_launch,  "PLAY",    game_count > 0, 1);
+        draw_button(ren, btn_engine,  eng_label, 1, eng_idx != 0);
         draw_button(ren, btn_refresh, "REFRESH", 1, 0);
         if (game_count > VISIBLE_ROWS) {
             draw_button(ren, btn_prev, "PREV", scroll > 0, 0);
@@ -566,6 +596,9 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
         SDL_RenderPresent(ren);
     }
 
+    if (engine_profile_io && engine_profile_size > 0) {
+        snprintf(engine_profile_io, engine_profile_size, "%s", ENGINE_PROFILES[eng_idx]);
+    }
     free(games);
     return result;
 }
