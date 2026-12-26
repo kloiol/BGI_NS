@@ -1,13 +1,13 @@
-# OpenBGI Switch (V5)
+# OpenBGI Switch (V7)
 
 Native Nintendo Switch (`.nro`) host wired directly to [Cytlan/openbgi](https://github.com/Cytlan/openbgi) v1.0 (`include/openbgi.h`) using `devkitA64`, `libnx`, `switch-sdl2`, and `switch-freetype`.
 
 ## Building on GitHub Actions
 
-1. Extract `openbgi-switch-V5.zip` and push its contents to your GitHub repository.
+1. Extract `openbgi-switch-V7.zip` and push its contents to your GitHub repository.
 2. Run **Build Switch NRO** in the **Actions** tab (it runs automatically on pushes to `main`).
 3. The workflow clones `Cytlan/openbgi`, cross-compiles `libopenbgi-arm64.a` with `aarch64-none-elf-gcc` (embedding BIZ UD Gothic/Mincho Japanese fonts and `stb_vorbis`), and links `openbgi-switch.nro`.
-4. Download the `openbgi-switch-V5-nro` artifact.
+4. Download `openbgi-switch.nro` directly from the repository's **Releases** tab (published automatically on every build) or from the `openbgi-switch-V7-nro` workflow artifact.
 
 ## Running an Owned BGI Visual Novel on Atmosphere
 
@@ -26,3 +26,7 @@ Native Nintendo Switch (`.nro`) host wired directly to [Cytlan/openbgi](https://
 - **`L` / `R` / Right stick / Two-finger drag / Swipe:** Backlog / forward scroll
 - **Left stick / D-Pad:** Move virtual pointer / focus clickable targets
 - **`L + R + Plus`:** Cleanly close game and return to hbmenu
+
+## Diagnostics & Crash Log
+
+Every launch writes a real-time flushed log (`openbgi_crashlog.txt`, including `stderr` from OpenBGI, SDL2, and FreeType) in the same folder as `openbgi-switch.nro`.
