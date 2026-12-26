@@ -327,23 +327,28 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
                             }
                         }
                         break;
-                    case SDL_CONTROLLER_BUTTON_A:
+                    /* Positional SDL2 mapping on Switch:
+                     * BUTTON_B = physical Switch A (East / Confirm)
+                     * BUTTON_A = physical Switch B (South / Cancel)
+                     * BUTTON_Y = physical Switch X (North / Refresh) */
+                    case SDL_CONTROLLER_BUTTON_B:
                         if (game_count > 0) {
                             snprintf(out_game_path, out_game_path_size, "%s", games[selected].path);
-                            host_log_printf("Menu selected (pad A): '%s'", out_game_path);
+                            host_log_printf("Menu selected (Switch A): '%s'", out_game_path);
                             result = HOST_MENU_LAUNCH;
                             done = true;
                         }
                         break;
-                    case SDL_CONTROLLER_BUTTON_X:
+                    case SDL_CONTROLLER_BUTTON_Y:
                         game_count = host_files_list_games(games_dir, games, MAX_GAMES);
                         selected = 0;
                         scroll = 0;
                         snprintf(info_msg, sizeof(info_msg), "Refreshed: found %d game(s).", game_count);
-                        host_log_printf("Menu refreshed (pad X): %d game(s)", game_count);
+                        host_log_printf("Menu refreshed (Switch X): %d game(s)", game_count);
                         break;
-                    case SDL_CONTROLLER_BUTTON_B:
+                    case SDL_CONTROLLER_BUTTON_A:
                     case SDL_CONTROLLER_BUTTON_START:
+                        host_log_printf("Menu exit pressed (sdl_btn=%d)", (int)ev.cbutton.button);
                         result = HOST_MENU_EXIT;
                         done = true;
                         break;
