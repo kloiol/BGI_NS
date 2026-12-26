@@ -32,58 +32,69 @@ def patch_version_c(root: Path) -> None:
 def patch_opset_c(root: Path) -> None:
     p = root / "src/vm/opset.c"
     s = p.read_text(encoding="utf-8")
-    # Check if already shifted (7-digit hex masks)
     if "0x1ffffff" in s:
         return
 
-    # Parse kOpSet tables family by family
-    # Each family block starts with "\t{" and ends with "\t},"
-    # Inside kOpSet, hex literals are 0x[0-9a-fA-F]{6}
-    # OPFAM_91 is the 4th family (index 3: 0=main, 1=90, 2=91? Wait - let's check!)
-    # Rather than guessing family index, locate the comment "// 91" or "// gfx1"
     lines = s.splitlines(keepends=True)
     in_kops = False
+    brace_depth = 0
     family_idx = -1
     op_idx = 0
-    # Wait: let's detect family by comment or brace depth
-    # Let's find the exact family comments in opset.c!
-    brace_depth = 0
+
     op91_add = {0x00, 0x03, 0x06, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
                 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7}
+    op92_add = {0x1B}
 
     out = []
-    is_91_family = False
+    cur_family = ""
+    patched_91 = 0
+    patched_92 = 0
+
     for line in lines:
         if "const uint32_t kOpSet" in line:
             in_kops = True
         if in_kops:
-            stripped = line.strip()
-            if stripped.startswith("//") and ("91" in stripped or "gfx1" in stripped.lower()):
-                is_91_family = True
-            elif stripped.startswith("//") and ("90" in stripped or "92" in stripped or "main" in stripped.lower() or "sys" in stripped.lower() or "snd" in stripped.lower() or "ext" in stripped.lower()):
-                is_91_family = False
+            low_line = line.lower()
+            if ("opfam_91" in low_line) or ("//" in low_line and ("91" in low_line or "gfx1" in low_line)):
+                cur_family = "91"
+            elif ("opfam_92" in low_line) or ("//" in low_line and ("92" in low_line or "gfx2" in low_line)):
+                cur_family = "92"
+            elif ("opfam_90" in low_line) or ("opfam_80" in low_line) or ("opfam_a0" in low_line) or (
+                "//" in low_line and any(k in low_line for k in ("90", "80", "a0", "main", "sys", "snd", "ext", "gfx0"))
+            ):
+                cur_family = "other"
 
             if "{" in line and "}" not in line:
                 brace_depth += 1
                 if brace_depth == 2:
+                    family_idx += 1
                     op_idx = 0
             elif "}" in line and "{" not in line:
                 brace_depth -= 1
                 if brace_depth == 1:
-                    is_91_family = False
+                    cur_family = ""
                 elif brace_depth == 0:
                     in_kops = False
 
             if brace_depth == 2 and "0x" in line:
+                is_91 = (cur_family == "91") or (cur_family == "" and family_idx == 2)
+                is_92 = (cur_family == "92") or (cur_family == "" and family_idx == 3)
+
                 def repl(m: re.Match) -> str:
-                    nonlocal op_idx
+                    nonlocal op_idx, patched_91, patched_92
                     val = int(m.group(0), 16)
                     low = val & ((1 << 18) - 1)
                     high = (val >> 18) << 19
                     bit18 = ((val >> 17) & 1) << 18
-                    if is_91_family and op_idx in op91_add:
+                    if is_91 and op_idx in op91_add:
                         bit18 = 1 << 18
+                        patched_91 += 1
                     new_val = low | bit18 | high
+                    if is_92 and op_idx in op92_add:
+                        # Mark 92 1B (AlphaDilate) supported for GEN_1_640 (bit 17) through GEN_LAST
+                        for b in range(17, 25):
+                            new_val |= (1 << b)
+                        patched_92 += 1
                     op_idx += 1
                     return f"0x{new_val:07x}"
 
@@ -96,6 +107,7 @@ def patch_opset_c(root: Path) -> None:
             raise RuntimeError('"1.640" not found in kGenNames in opset.c')
         text = text.replace('"1.640",', '"1.640", "1.644",', 1)
     p.write_text(text, encoding="utf-8")
+    print(f"patch_opset_c: patched_91={patched_91}, patched_92={patched_92}, families={family_idx + 1}")
 
 
 def patch_detect_c(root: Path) -> None:
