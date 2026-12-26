@@ -14,11 +14,10 @@ TARGET      := openbgi-switch
 BUILD       := build
 SOURCES     := source
 DATA        := data
-INCLUDES    := source external/openbgi/include
 
 APP_TITLE   := OpenBGI Switch
 APP_AUTHOR  := OpenBGI Switch Contributors
-APP_VERSION := 0.3.0
+APP_VERSION := 0.5.0
 
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
@@ -29,8 +28,14 @@ FT_LIBS     := $(shell $(PKG_CONFIG) --static --libs freetype2)
 
 OPENBGI_LIB := $(TOPDIR)/external/openbgi/bin/linux/libopenbgi-arm64.a
 
+INCLUDE_DIRS := -I$(TOPDIR)/source \
+                -I$(TOPDIR)/external/openbgi/include \
+                -I$(LIBNX)/include \
+                -I$(PORTLIBS)/include
+
 CFLAGS := -std=c99 -O2 -Wall -Wextra -ffunction-sections \
-          $(ARCH) $(DEFINES) -D__SWITCH__ -D_POSIX_C_SOURCE=200809L $(SDL2_CFLAGS)
+          $(ARCH) $(DEFINES) -D__SWITCH__ -D_POSIX_C_SOURCE=200809L \
+          $(SDL2_CFLAGS) $(INCLUDE_DIRS)
 
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
@@ -43,21 +48,17 @@ LIBDIRS := $(PORTLIBS) $(LIBNX)
 #---------------------------------------------------------------------------------
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 
-export OUTPUT  := $(CURDIR)/$(TARGET)
-export TOPDIR  := $(CURDIR)
-export VPATH   := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
-                  $(foreach dir,$(DATA),$(CURDIR)/$(dir))
-export DEPSDIR := $(CURDIR)/$(BUILD)
+export OUTPUT   := $(CURDIR)/$(TARGET)
+export TOPDIR   := $(CURDIR)
+export VPATH    := $(CURDIR)/$(SOURCES)
+export DEPSDIR  := $(CURDIR)/$(BUILD)
 
-CFILES   := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
-CPPFILES := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
-SFILES   := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
+# Explicitly list active host sources so leftover files from earlier versions are ignored
+CFILES   := main.c host_files.c
 
-export LD      := $(CC)
-export OFILES  := $(CPPFILES:.cpp=.o) $(CFILES:.c=.o) $(SFILES:.s=.o)
-export INCLUDE := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
-                  $(foreach dir,$(LIBDIRS),-I$(dir)/include) \
-                  -I$(CURDIR)/$(BUILD)
+export LD       := $(CC)
+export OFILES   := $(CFILES:.c=.o)
+export INCLUDE  := $(INCLUDE_DIRS) -I$(CURDIR)/$(BUILD)
 export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
 .PHONY: $(BUILD) clean all
