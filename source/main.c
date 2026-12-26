@@ -109,10 +109,10 @@ static void update_pad_state(SwitchHost *host) {
     memset(&st, 0, sizeof(st));
     st.size = (uint32_t)sizeof(st);
 
-    if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_B)) st.buttons |= OPENBGI_PAD_SOUTH;
-    if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_A)) st.buttons |= OPENBGI_PAD_EAST;
-    if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_Y)) st.buttons |= OPENBGI_PAD_WEST;
-    if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_X)) st.buttons |= OPENBGI_PAD_NORTH;
+    if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_A)) st.buttons |= OPENBGI_PAD_SOUTH;
+    if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_B)) st.buttons |= OPENBGI_PAD_EAST;
+    if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_X)) st.buttons |= OPENBGI_PAD_WEST;
+    if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_Y)) st.buttons |= OPENBGI_PAD_NORTH;
     if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) st.buttons |= OPENBGI_PAD_L1;
     if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) st.buttons |= OPENBGI_PAD_R1;
     if (SDL_GameControllerGetButton(host->pad, SDL_CONTROLLER_BUTTON_BACK)) st.buttons |= OPENBGI_PAD_SELECT;
@@ -401,13 +401,17 @@ int main(int argc, char **argv) {
     host_log_printf("Ensured games_dir='%s' (ok=%d), data_dir='%s' (ok=%d)",
                     games_dir, games_ok, data_dir, data_ok);
 
+    /* Use deterministic positional mapping on Switch:
+     * SDL_CONTROLLER_BUTTON_B = East (Switch A), BUTTON_A = South (Switch B),
+     * SDL_CONTROLLER_BUTTON_Y = North (Switch X), BUTTON_X = West (Switch Y). */
+    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
+
     host_log_printf("Step 1: SDL_Init...");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
         host_log_printf("ERROR: SDL_Init failed: %s", SDL_GetError());
         host_log_shutdown("sdl_init_failed");
         return 1;
     }
-    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "1");
 
     host_log_printf("Step 2: SDL_CreateWindow & SDL_CreateRenderer...");
     SDL_Window *win = SDL_CreateWindow(
