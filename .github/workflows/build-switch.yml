@@ -86,7 +86,7 @@ jobs:
       - name: Upload .nro artifact
         uses: actions/upload-artifact@v4
         with:
-          name: openbgi-switch-V21-nro
+          name: openbgi-switch-V22-nro
           path: dist/switch/openbgi/*.nro
           if-no-files-found: error
 
@@ -98,7 +98,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           else
             APP_VER="$(awk -F':=' '/^APP_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Makefile)"
-            APP_VER="${APP_VER:-0.21.0}"
+            APP_VER="${APP_VER:-0.22.0}"
             TAG="v${APP_VER}-run${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
