@@ -315,7 +315,7 @@ static void pump_sdl_audio(OpenBGI_t *engine, SDL_AudioDeviceID dev, AudioQueueD
 
         OpenBGI_AudioRead(engine, pcm, AUDIO_CHUNK_FRAMES);
         if (SDL_QueueAudio(dev, pcm, chunk_bytes) != 0) {
-            if (diag && diag->heartbeats < 10u) {
+            if (diag && diag->heartbeats < 30u) {
                 diag->heartbeats++;
                 host_log_printf("Audio: SDL_QueueAudio failed: %s", SDL_GetError());
             }
@@ -348,7 +348,7 @@ static void pump_sdl_audio(OpenBGI_t *engine, SDL_AudioDeviceID dev, AudioQueueD
                                     (unsigned)diag->pushes, (unsigned)(queued + chunk_bytes));
                 }
             }
-            if ((diag->pushes % 120u) == 0u && diag->heartbeats < 10u) {
+            if ((diag->pushes % 120u) == 0u && diag->heartbeats < 30u) {
                 diag->heartbeats++;
                 host_log_printf("Audio: push #%u peak=%d queued=%u bytes",
                                 (unsigned)diag->pushes, peak, (unsigned)(queued + chunk_bytes));
