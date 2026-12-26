@@ -1,13 +1,13 @@
-# OpenBGI Switch (V3)
+# OpenBGI Switch (V4)
 
 Native Nintendo Switch (`.nro`) host wired directly to [Cytlan/openbgi](https://github.com/Cytlan/openbgi) v1.0 (`include/openbgi.h`) using `devkitA64`, `libnx`, `switch-sdl2`, and `switch-freetype`.
 
 ## Building on GitHub Actions
 
-1. Extract `openbgi-switch-V3.zip` and push its contents to your GitHub repository.
+1. Extract `openbgi-switch-V4.zip` and push its contents to your GitHub repository.
 2. Run **Build Switch NRO** in the **Actions** tab (it runs automatically on pushes to `main`).
 3. The workflow clones `Cytlan/openbgi`, cross-compiles `libopenbgi-arm64.a` with `aarch64-none-elf-gcc` (embedding BIZ UD Gothic/Mincho Japanese fonts and `stb_vorbis`), and links `openbgi-switch.nro`.
-4. Download the `openbgi-switch-V3-nro` artifact.
+4. Download the `openbgi-switch-V4-nro` artifact.
 
 ## Running an Owned BGI Visual Novel on Atmosphere
 
