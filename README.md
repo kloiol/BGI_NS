@@ -1,13 +1,13 @@
-# OpenBGI Switch (V7)
+# OpenBGI Switch (V8)
 
 Native Nintendo Switch (`.nro`) host wired directly to [Cytlan/openbgi](https://github.com/Cytlan/openbgi) v1.0 (`include/openbgi.h`) using `devkitA64`, `libnx`, `switch-sdl2`, and `switch-freetype`.
 
 ## Building on GitHub Actions
 
-1. Extract `openbgi-switch-V7.zip` and push its contents to your GitHub repository.
+1. Extract `openbgi-switch-V8.zip` and push its contents to your GitHub repository.
 2. Run **Build Switch NRO** in the **Actions** tab (it runs automatically on pushes to `main`).
 3. The workflow clones `Cytlan/openbgi`, cross-compiles `libopenbgi-arm64.a` with `aarch64-none-elf-gcc` (embedding BIZ UD Gothic/Mincho Japanese fonts and `stb_vorbis`), and links `openbgi-switch.nro`.
-4. Download `openbgi-switch.nro` directly from the repository's **Releases** tab (published automatically on every build) or from the `openbgi-switch-V7-nro` workflow artifact.
+4. Download `openbgi-switch.nro` directly from the repository's **Releases** tab (published automatically on every build) or from the `openbgi-switch-V8-nro` workflow artifact.
 
 ## Running an Owned BGI Visual Novel on Atmosphere
 
@@ -15,7 +15,7 @@ Native Nintendo Switch (`.nro`) host wired directly to [Cytlan/openbgi](https://
 2. Copy your owned BGI visual novel folder (or a `.zip` / `.iso` under 4 GB on FAT32) into:
    `sdmc:/switch/openbgi/games/<YourGame>/`
 3. Launch hbmenu in **Full RAM mode (Title Override: hold `R` while opening an installed title)** — do not use Album applet mode for real games.
-4. Start `openbgi-switch.nro`. It automatically boots the first game found in `sdmc:/switch/openbgi/games/`.
+4. Start `openbgi-switch.nro`. On first boot it automatically creates a `games/` folder next to the `.nro` and opens a touch-friendly game picker menu.
 
 ## Controls (via OpenBGI's Native Pad & Touch Engine)
 

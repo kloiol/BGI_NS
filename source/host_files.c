@@ -591,6 +591,60 @@ static int has_ext_ci(const char *name, const char *ext) {
     return ci_eq(name + (nl - el), ext);
 }
 
+
+int host_files_ensure_dir(const char *path) {
+    if (!path || path[0] == '\0') return 0;
+    mkdir_p(path);
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+
+static int ci_cmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        ++a;
+        ++b;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+static int cmp_game_entries(const void *pa, const void *pb) {
+    const HostGameEntry *a = (const HostGameEntry *)pa;
+    const HostGameEntry *b = (const HostGameEntry *)pb;
+    return ci_cmp(a->name, b->name);
+}
+
+int host_files_list_games(const char *games_root, HostGameEntry *out, int max_entries) {
+    if (!games_root || !out || max_entries <= 0) return 0;
+    DIR *d = opendir(games_root);
+    if (!d) return 0;
+
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && count < max_entries) {
+        if (ent->d_name[0] == '.') continue;
+        char full[1024];
+        snprintf(full, sizeof(full), "%s/%s", games_root, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        int is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+        if (is_dir || has_ext_ci(ent->d_name, ".zip") || has_ext_ci(ent->d_name, ".iso")) {
+            copy_str(out[count].name, sizeof(out[count].name), ent->d_name);
+            copy_str(out[count].path, sizeof(out[count].path), full);
+            out[count].is_dir = is_dir;
+            count++;
+        }
+    }
+    closedir(d);
+
+    if (count > 1) {
+        qsort(out, (size_t)count, sizeof(HostGameEntry), cmp_game_entries);
+    }
+    return count;
+}
+
 int host_files_find_first_game(const char *games_root, char *out_path, size_t out_size) {
     if (!games_root || !out_path || out_size == 0) return 0;
     out_path[0] = '\0';
