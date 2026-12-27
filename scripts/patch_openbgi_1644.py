@@ -1328,7 +1328,7 @@ def patch_arc_cache(root: Path) -> None:
             "}"
         )
         new_ctor = (
-            "#define ARC_OPEN_POOL_MAX 6\n"
+            "#define ARC_OPEN_POOL_MAX 32\n"
             "static FileSet_t* g_arcOpenPool[ARC_OPEN_POOL_MAX];\n"
             "static uint32_t g_arcOpenStamp[ARC_OPEN_POOL_MAX];\n"
             "static uint32_t g_arcOpenClock = 1u;\n\n"
@@ -3384,14 +3384,36 @@ def patch_v15_loader_and_codecs(root: Path) -> None:
         new_arcdec = (
             "\t{\n"
             "\t\tint pooled = 0;\n"
+            "\t\tuint32_t arcGot;\n"
             "\t\traw = RawAcquire(o, n, &pooled);\n"
-            "\t\tr = ArcMgr_Read(o, o->files.arcMgr, raw, path, name) == n ? DecodeRange(o, dst, raw, n, off, size, &out) : 5;\n"
+            "\t\tarcGot = ArcMgr_Read(o, o->files.arcMgr, raw, path, name);\n"
+            "\t\tif(arcGot != n)\n"
+            "\t\t{\n"
+            "\t\t\tfprintf(stderr, \"openbgi-load: ArcMgr_Read short read (got=%u, expected=%u) for '%s' in '%s'\\n\", (unsigned)arcGot, (unsigned)n, name ? name : \"?\", path ? path : \"?\");\n"
+            "\t\t\tfflush(stderr);\n"
+            "\t\t\tr = 5;\n"
+            "\t\t}\n"
+            "\t\telse\n"
+            "\t\t{\n"
+            "\t\t\tr = DecodeRange(o, dst, raw, n, off, size, &out);\n"
+            "\t\t\tif(r == 5 || r == 6)\n"
+            "\t\t\t{\n"
+            "\t\t\t\tchar mstr[9];\n"
+            "\t\t\t\tint mi;\n"
+            "\t\t\t\tfor(mi = 0; mi < 8; mi++) { uint8_t mc = (uint32_t)mi < n ? raw[mi] : 0; mstr[mi] = (mc >= 0x20 && mc < 0x7f) ? (char)mc : '.'; }\n"
+            "\t\t\t\tmstr[8] = 0;\n"
+            "\t\t\t\tfprintf(stderr, \"openbgi-load: DecodeRange failed (r=%d, n=%u, off=%u, req=%u, magic=%02X%02X%02X%02X%02X%02X%02X%02X '%s') for '%s' in '%s'\\n\", r, (unsigned)n, (unsigned)off, (unsigned)size, n>0?raw[0]:0, n>1?raw[1]:0, n>2?raw[2]:0, n>3?raw[3]:0, n>4?raw[4]:0, n>5?raw[5]:0, n>6?raw[6]:0, n>7?raw[7]:0, mstr, name ? name : \"?\", path ? path : \"?\");\n"
+            "\t\t\t\tfflush(stderr);\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
             "\t\tRawRelease(o, raw, pooled);\n"
             "\t}"
         )
         if old_arcdec not in lfs:
             raise RuntimeError("ArcReadDecoded RawAlloc block not found in loadfile.c")
         lfs = lfs.replace(old_arcdec, new_arcdec, 1)
+        if "#include <stdio.h>" not in lfs:
+            lfs = "#include <stdio.h>\n" + lfs
         lf.write_text(lfs, encoding="utf-8")
 
 
@@ -4990,6 +5012,38 @@ def patch_invalid_bitmap_guard(root: Path) -> None:
         if old_ret not in lf_s:
             raise RuntimeError("ArcReadDecoded return tail not found in loadfile.c")
         lf_p.write_text(lf_s.replace(old_ret, new_ret, 1), encoding="utf-8")
+
+
+
+    # 5. Guard "The specified copy source bitmap [ %d ] is invalid" (e.g. 91 1F) so missing sprites don't abort the VM
+    copy_macros = []
+    for hp in (root / "src").rglob("*.h"):
+        ht = hp.read_text(encoding="utf-8", errors="ignore")
+        for m in re.finditer(r'^\s*#define\s+(MSG_\w+)\s+.*"The specified copy source bitmap', ht, re.M):
+            copy_macros.append(m.group(1))
+    if copy_macros:
+        macro_alt = "|".join(re.escape(x) for x in sorted(set(copy_macros)))
+        pat = re.compile(rf'GFX_ERROR\s*\(\s*(?:{macro_alt})\s*,([^;]*?)\)\s*;')
+        n_copy = 0
+        for cp in (root / "src/vm").glob("ops_gfx*.c"):
+            cs = cp.read_text(encoding="utf-8")
+            if "openbgi-gfx: copy src invalid" in cs:
+                continue
+            def _repl_copy(m):
+                nonlocal n_copy
+                n_copy += 1
+                return (
+                    f'{{ static int _cw = 0; if (_cw < 64) {{ _cw++; '
+                    f'fprintf(stderr, "openbgi-gfx: copy src invalid (warn %d/64)\\n", _cw); '
+                    f'fflush(stderr); }} return 0; }}'
+                )
+            ncs = pat.sub(_repl_copy, cs)
+            if ncs != cs:
+                if "#include <stdio.h>" not in ncs:
+                    ncs = "#include <stdio.h>\n" + ncs
+                cp.write_text(ncs, encoding="utf-8")
+        if n_copy:
+            print(f"patch_invalid_bitmap_guard: guarded {n_copy} copy-source bitmap error site(s) ({copy_macros})")
 
 
 def main() -> None:
