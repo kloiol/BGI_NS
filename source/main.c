@@ -20,6 +20,7 @@
 #include "host_log.h"
 #include "host_menu.h"
 #include "host_settings.h"
+#include "host_shiori.h"
 #if defined(__has_include)
 #  if __has_include("host_ffmovie_glue.h")
 #    include "host_ffmovie_glue.h"
@@ -255,6 +256,7 @@ typedef struct SwitchHost {
     uint64_t last_cursor_activity_ms;
     int cursor_hidden;
     int open_settings_req;
+    int open_shiori_req;
 } SwitchHost;
 
 static const char *applet_type_name(AppletType at) {
@@ -529,6 +531,12 @@ static void update_pad_state(SwitchHost *host, uint64_t now_ms) {
         host->open_settings_req = 1;
     }
 
+    /* Physical Switch X (North) with L+R opens the Shiori overlay */
+    if ((st.buttons & (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_NORTH)) ==
+        (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_NORTH)) {
+        host->open_shiori_req = 1;
+    }
+
     if ((st.buttons & (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_START)) ==
         (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_START)) {
         host_log_printf("Exit combo (L+R+Plus) pressed; returning to menu");
@@ -548,6 +556,20 @@ static int answer_request(const OpenBGI_Request_t *q) {
     }
     host_log_printf("OpenBGI Request id=%u kind=%d -> answering 0", (unsigned)q->id, q->kind);
     return 0;
+}
+
+static void game_key_from_path(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!path || !path[0]) return;
+    size_t len = strlen(path);
+    while (len > 0 && (path[len - 1] == '/' || path[len - 1] == '\\')) len--;
+    size_t start = len;
+    while (start > 0 && path[start - 1] != '/' && path[start - 1] != '\\') start--;
+    size_t n = len - start;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, path + start, n);
+    out[n] = '\0';
 }
 
 static int clampi(int v, int lo, int hi) {
@@ -676,8 +698,8 @@ static void perf_draw_overlay(SDL_Renderer *ren, const PerfTracker *pt) {
         SDL_RenderFillRects(ren, bars_fps, nf);
     }
 
-    host_ui_draw_text(ren, box.x + 12, box.y + 185, 1, 148, 163, 184,
-                      "L+R+MINUS: SETTINGS   L+R+PLUS: MENU", 0);
+    host_ui_draw_text(ren, box.x + 10, box.y + 185, 1, 148, 163, 184,
+                      "L+R+-:SET  L+R+X:SHIORI  L+R++:MENU", 0);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
 }
 
@@ -965,6 +987,10 @@ static int run_game_session(SDL_Renderer *ren,
             OpenBGI_SetAudioLead(host->engine, 120);
         }
 
+        char game_key[256];
+        game_key_from_path(game_path, game_key, sizeof(game_key));
+        host_shiori_session_begin(game_key);
+
         bool running = true;
         uint64_t frame_num = 0;
         int last_expose = -999;
@@ -981,13 +1007,30 @@ static int run_game_session(SDL_Renderer *ren,
             if (host->open_settings_req) {
                 host->open_settings_req = 0;
                 audout.paused = 1;
+                host_shiori_session_tick(now_ms, 1);
                 host_settings_run_ui(ren, &host->pad, &host->pad_id, settings, nro_dir);
+                host_shiori_session_tick(SDL_GetTicks64(), 1);
                 SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
                 blur_force_refresh = 1;
                 perf->last_ns = 0;
                 audout.paused = 0;
                 continue;
             }
+
+            if (host->open_shiori_req) {
+                host->open_shiori_req = 0;
+                audout.paused = 1;
+                host_shiori_session_tick(now_ms, 1);
+                host_shiori_run_overlay(ren, &host->pad, &host->pad_id, game_key, 0);
+                host_shiori_session_tick(SDL_GetTicks64(), 1);
+                SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
+                blur_force_refresh = 1;
+                perf->last_ns = 0;
+                audout.paused = 0;
+                continue;
+            }
+
+            host_shiori_session_tick(now_ms, 0);
 
             if (!host->cursor_hidden &&
                 (now_ms - host->last_cursor_activity_ms) >= (uint64_t)settings->cursor_hide_ms) {
@@ -1210,6 +1253,7 @@ static int run_game_session(SDL_Renderer *ren,
 
             SDL_RenderPresent(ren);
         }
+        host_shiori_session_end();
     }
 
     host_log_printf("Game session teardown...");
@@ -1253,7 +1297,7 @@ int main(int argc, char **argv) {
 
     char games_dir[640];
     char data_dir[640];
-    snprintf(games_dir, sizeof(games_dir), "%s/games", nro_dir);
+    snprintf(games_dir, sizeof(games_dir), "%s/BGI_games", nro_dir);
     snprintf(data_dir, sizeof(data_dir), "%s/data", nro_dir);
 
     int games_ok = host_files_ensure_dir(games_dir);
@@ -1263,6 +1307,7 @@ int main(int argc, char **argv) {
 
     HostSettings settings;
     host_settings_load(&settings, nro_dir);
+    host_shiori_init(nro_dir);
 
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
 
@@ -1353,6 +1398,7 @@ int main(int argc, char **argv) {
     }
 
     host_log_printf("Final teardown...");
+    host_shiori_shutdown();
     switch_pool_destroy(&thread_pool);
     host_ui_shutdown_font();
     if (pad) {
