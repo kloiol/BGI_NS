@@ -48,11 +48,19 @@ typedef enum AlbumSource {
 } AlbumSource;
 
 typedef enum WtSource {
-    WT_SRC_SEIYA      = 0,
+    WT_SRC_AUTO       = 0,
     WT_SRC_NOOKGAMING = 1,
-    WT_SRC_CUSTOM     = 2,
-    WT_SRC_LOCAL      = 3
+    WT_SRC_SEIYA      = 2,
+    WT_SRC_SEARCH     = 3,
+    WT_SRC_LOCAL      = 4
 } WtSource;
+
+#define WT_PICK_MAX 12
+typedef struct WtPickItem {
+    char title[192];
+    char url[384];
+    uint8_t is_nook;
+} WtPickItem;
 
 typedef struct LibraryVndbResult {
     char id[24];
@@ -181,11 +189,12 @@ static const char *status_name(int st) {
 
 static const char *wt_source_btn_label(WtSource src) {
     switch (src) {
-        case WT_SRC_SEIYA:      return "SRC: SEIYA (EN)";
+        case WT_SRC_AUTO:       return "SRC: AUTO (SHIORI)";
         case WT_SRC_NOOKGAMING: return "SRC: NOOKGAMING";
-        case WT_SRC_CUSTOM:     return "SRC: CUSTOM URL";
+        case WT_SRC_SEIYA:      return "SRC: SEIYA (EN)";
+        case WT_SRC_SEARCH:     return "SRC: FIND / URL";
         case WT_SRC_LOCAL:      return "SRC: LOCAL TXT";
-        default:                return "SRC: SEIYA (EN)";
+        default:                return "SRC: AUTO (SHIORI)";
     }
 }
 
@@ -969,7 +978,9 @@ static int library_http_request(const char *url,
     memset(&mb, 0, sizeof(mb));
     struct curl_slist *hdrs = NULL;
     hdrs = curl_slist_append(hdrs, "User-Agent: OpenBGI-Switch-Library/1.0");
-    if (body) {
+    if (method && strcmp(method, "POST_FORM") == 0) {
+        hdrs = curl_slist_append(hdrs, "Content-Type: application/x-www-form-urlencoded;charset=utf-8");
+    } else if (body) {
         hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
     }
     if (auth_header && auth_header[0]) {
@@ -986,7 +997,7 @@ static int library_http_request(const char *url,
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
-    if (method && strcmp(method, "POST") == 0) {
+    if (method && (strcmp(method, "POST") == 0 || strcmp(method, "POST_FORM") == 0)) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body ? body : "");
     } else if (method && strcmp(method, "PATCH") == 0) {
@@ -1585,14 +1596,14 @@ static char *json_dup_unescaped_str(const char *p) {
 
 static void draw_busy_banner(SDL_Renderer *ren, const char *line1, const char *line2) {
     if (!ren) return;
-    SDL_Rect box = { 210, 290, 860, 140 };
-    host_ui_fill_rect(ren, box, 15, 23, 42, 245);
+    SDL_Rect box = { 190, 290, 900, 140 };
+    host_ui_fill_rect(ren, box, 15, 23, 42, 248);
     host_ui_outline_rect(ren, box, 3, 96, 165, 250, 255);
     if (line1 && line1[0]) {
-        host_ui_draw_text(ren, box.x + 28, box.y + 34, 3, 248, 250, 252, line1, 34);
+        host_ui_draw_text(ren, box.x + 28, box.y + 34, 3, 248, 250, 252, line1, 36);
     }
     if (line2 && line2[0]) {
-        host_ui_draw_text(ren, box.x + 28, box.y + 84, 2, 125, 211, 252, line2, 54);
+        host_ui_draw_text(ren, box.x + 28, box.y + 84, 2, 125, 211, 252, line2, 58);
     }
     SDL_RenderPresent(ren);
 }
@@ -1604,8 +1615,6 @@ static void url_encode_utf8(const char *in, char *out, size_t cap) {
         unsigned char c = (unsigned char)in[i];
         if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
             out[j++] = (char)c;
-        } else if (c == ' ') {
-            out[j++] = '+';
         } else {
             out[j++] = '%';
             out[j++] = hex[(c >> 4) & 0xF];
@@ -1615,13 +1624,10 @@ static void url_encode_utf8(const char *in, char *out, size_t cap) {
     out[j] = '\0';
 }
 
-static int has_japanese_utf8(const char *s) {
+static int has_non_ascii(const char *s) {
     if (!s) return 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-        /* Hiragana/Katakana/CJK/Fullwidth UTF-8 3-byte sequences start with 0xE3..0xE9 or 0xEF */
-        if ((*p >= 0xE3 && *p <= 0xE9) || *p == 0xEF) {
-            if ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) return 1;
-        }
+        if (*p >= 0x80) return 1;
     }
     return 0;
 }
@@ -1653,102 +1659,383 @@ static int is_valid_utf8_sample(const char *s, size_t max_check) {
     return saw_non_ascii ? 1 : 2;
 }
 
+/*
+ * Mirrors Shiori's decode(bytes, encoding_rs::EUC_JP):
+ * inspects the first 2048 bytes for charset= and defaults to EUC-JP (not Shift-JIS)
+ * when the page is non-UTF-8 without an explicit Shift-JIS declaration.
+ */
 static char *decode_html_to_utf8(const char *raw) {
     if (!raw) return NULL;
     size_t raw_len = strlen(raw);
-    int is_sjis = 0;
-    if (ci_strstr(raw, "shift_jis") || ci_strstr(raw, "shift-jis") || ci_strstr(raw, "x-sjis")) {
-        is_sjis = 1;
-    } else if (is_valid_utf8_sample(raw, raw_len < 16384 ? raw_len : 16384) == 0) {
-        is_sjis = 1;
+    char head_buf[2049];
+    size_t hlen = raw_len < 2048 ? raw_len : 2048;
+    memcpy(head_buf, raw, hlen);
+    head_buf[hlen] = '\0';
+
+    int mode = 0; /* 0 = auto, 1 = utf8, 2 = sjis, 3 = eucjp */
+    const char *cs = ci_strstr(head_buf, "charset=");
+    if (cs) {
+        cs += 8;
+        while (*cs == ' ' || *cs == '"' || *cs == '\'') cs++;
+        if (ci_starts_with(cs, "utf-8") || ci_starts_with(cs, "utf8")) mode = 1;
+        else if (ci_starts_with(cs, "shift_jis") || ci_starts_with(cs, "shift-jis") ||
+                 ci_starts_with(cs, "sjis") || ci_starts_with(cs, "x-sjis") ||
+                 ci_starts_with(cs, "cp932") || ci_starts_with(cs, "windows-31j")) mode = 2;
+        else if (ci_starts_with(cs, "euc-jp") || ci_starts_with(cs, "euc_jp") ||
+                 ci_starts_with(cs, "eucjp")) mode = 3;
     }
-    if (!is_sjis) {
-        return strdup(raw);
+    if (mode == 0) {
+        int u = is_valid_utf8_sample(raw, raw_len < 16384 ? raw_len : 16384);
+        if (u == 1 || u == 2) mode = 1;
+        else mode = 3; /* Shiori default: EUC-JP */
     }
+
+    if (mode == 1) return strdup(raw);
     size_t out_cap = raw_len * 3 + 64;
     char *utf8 = (char *)malloc(out_cap);
     if (!utf8) return NULL;
-    host_cp932_to_utf8(raw, raw_len, utf8, out_cap);
+    if (mode == 2) {
+        host_cp932_to_utf8(raw, raw_len, utf8, out_cap);
+    } else {
+        host_eucjp_to_utf8(raw, raw_len, utf8, out_cap);
+    }
     return utf8;
 }
 
-static int translate_ja_batch_to_en(const char *ja_text, char *en_out, size_t en_cap) {
-    if (!ja_text || !ja_text[0] || !en_out || en_cap < 4) return 0;
-    size_t enc_cap = strlen(ja_text) * 3 + 64;
-    char *enc = (char *)malloc(enc_cap);
-    if (!enc) return 0;
-    url_encode_utf8(ja_text, enc, enc_cap);
-
-    size_t url_cap = strlen(enc) + 128;
-    char *url = (char *)malloc(url_cap);
-    if (!url) { free(enc); return 0; }
-    snprintf(url, url_cap,
-             "https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=en&dt=t&q=%s",
-             enc);
-    free(enc);
-
-    char *resp = NULL;
-    long code = 0;
-    char err[128] = "";
-    int ok = library_http_request(url, "GET", NULL, NULL, &resp, &code, err, sizeof(err));
-    free(url);
-    if (!ok || code < 200 || code >= 300 || !resp) {
-        free(resp);
-        return 0;
+static void resolve_url_https(const char *base_url, const char *rel, char *out, size_t cap) {
+    if (!rel || !out || cap == 0) return;
+    while (*rel == ' ' || *rel == '\t' || *rel == '\r' || *rel == '\n') rel++;
+    if (strncmp(rel, "https://", 8) == 0) {
+        copy_str(out, cap, rel);
+    } else if (strncmp(rel, "http://", 7) == 0) {
+        snprintf(out, cap, "https://%s", rel + 7);
+    } else if (strncmp(rel, "//", 2) == 0) {
+        snprintf(out, cap, "https:%s", rel);
+    } else if (rel[0] == '/') {
+        const char *scheme = strstr(base_url, "://");
+        const char *slash = scheme ? strchr(scheme + 3, '/') : NULL;
+        size_t host_len = slash ? (size_t)(slash - base_url) : strlen(base_url);
+        char host[256];
+        if (host_len >= sizeof(host)) host_len = sizeof(host) - 1;
+        memcpy(host, base_url, host_len);
+        host[host_len] = '\0';
+        snprintf(out, cap, "%s%s", host, rel);
+    } else {
+        const char *last_slash = strrchr(base_url, '/');
+        size_t dir_len = last_slash ? (size_t)(last_slash - base_url + 1) : strlen(base_url);
+        char dir[384];
+        if (dir_len >= sizeof(dir)) dir_len = sizeof(dir) - 1;
+        memcpy(dir, base_url, dir_len);
+        dir[dir_len] = '\0';
+        snprintf(out, cap, "%s%s", dir, rel);
     }
+    if (strncmp(out, "http://", 7) == 0) {
+        char tmp[512];
+        snprintf(tmp, sizeof(tmp), "https://%s", out + 7);
+        copy_str(out, cap, tmp);
+    }
+}
 
-    /* Parse [[["translated","orig",...], ...]] */
-    size_t out_len = 0;
-    const char *p = resp;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p == '[') p++;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p == '[') {
-        p++;
-        while (*p && *p != ']') {
-            while (*p && *p != '[' && *p != ']') p++;
-            if (*p != '[') break;
-            p++; /* enter segment array */
-            while (*p == ' ' || *p == '\t') p++;
-            if (*p == '"') {
-                p++;
-                while (*p && *p != '"') {
-                    if (*p == '\\' && p[1]) {
-                        p++;
-                        if (*p == 'n') {
-                            if (out_len + 1 < en_cap) en_out[out_len++] = '\n';
-                        } else if (*p == 'r') {
-                            /* skip */
-                        } else if (*p == 't') {
-                            if (out_len + 1 < en_cap) en_out[out_len++] = ' ';
-                        } else if (*p == 'u' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
-                                   isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
-                            char hx[5] = { p[1], p[2], p[3], p[4], '\0' };
-                            uint32_t cp = (uint32_t)strtoul(hx, NULL, 16);
-                            if (cp >= 32 && cp < 127) {
-                                if (out_len + 1 < en_cap) en_out[out_len++] = (char)cp;
-                            } else if (cp == 0x2018 || cp == 0x2019) {
-                                if (out_len + 1 < en_cap) en_out[out_len++] = '\'';
-                            } else if (cp == 0x201C || cp == 0x201D) {
-                                if (out_len + 1 < en_cap) en_out[out_len++] = '"';
-                            } else if (cp == 0x2013 || cp == 0x2014) {
-                                if (out_len + 1 < en_cap) en_out[out_len++] = '-';
-                            } else {
-                                out_len = append_utf8_cp(en_out, out_len, en_cap, cp);
-                            }
-                            p += 4;
-                        } else {
-                            if (out_len + 1 < en_cap) en_out[out_len++] = *p;
+/* Follows up to 3 HTML <meta http-equiv="refresh" content="...;url=..."> redirects like Shiori */
+static int library_http_fetch_follow_meta(const char *url,
+                                          char **out_text,
+                                          long *out_code,
+                                          char *final_url,
+                                          size_t final_cap,
+                                          char *err_out,
+                                          size_t err_cap) {
+    char cur_url[512];
+    copy_str(cur_url, sizeof(cur_url), url);
+    for (int hop = 0; hop < 4; ++hop) {
+        char *body = NULL;
+        long code = 0;
+        if (!library_http_request(cur_url, "GET", NULL, NULL, &body, &code, err_out, err_cap)) {
+            return 0;
+        }
+        if (code >= 200 && code < 300 && body) {
+            char head[4097];
+            size_t blen = strlen(body);
+            size_t hlen = blen < 4096 ? blen : 4096;
+            memcpy(head, body, hlen);
+            head[hlen] = '\0';
+            const char *m = head;
+            char next_rel[384] = "";
+            while ((m = ci_strstr(m, "<meta")) != NULL) {
+                const char *gt = strchr(m, '>');
+                if (!gt) break;
+                char tag[512];
+                size_t tlen = (size_t)(gt - m);
+                if (tlen >= sizeof(tag)) tlen = sizeof(tag) - 1;
+                memcpy(tag, m, tlen);
+                tag[tlen] = '\0';
+                if (ci_strstr(tag, "refresh")) {
+                    const char *up = ci_strstr(tag, "url=");
+                    if (up) {
+                        up += 4;
+                        while (*up == ' ' || *up == '"' || *up == '\'') up++;
+                        size_t j = 0;
+                        while (*up && *up != '"' && *up != '\'' && *up != ';' && *up != ' ' &&
+                               j + 1 < sizeof(next_rel)) {
+                            next_rel[j++] = *up++;
                         }
-                        p++;
-                    } else {
-                        if (out_len + 1 < en_cap) en_out[out_len++] = *p;
-                        p++;
+                        next_rel[j] = '\0';
+                        break;
                     }
                 }
-                if (*p == '"') p++;
+                m = gt + 1;
             }
-            /* Skip remainder of this segment array [...] */
+            if (next_rel[0] && hop < 3) {
+                char resolved[512];
+                resolve_url_https(cur_url, next_rel, resolved, sizeof(resolved));
+                if (strcmp(resolved, cur_url) != 0) {
+                    free(body);
+                    copy_str(cur_url, sizeof(cur_url), resolved);
+                    continue;
+                }
+            }
+        }
+        if (final_url && final_cap > 0) copy_str(final_url, final_cap, cur_url);
+        if (out_code) *out_code = code;
+        if (out_text) *out_text = body;
+        else free(body);
+        return 1;
+    }
+    snprintf(err_out, err_cap, "TOO MANY META REDIRECTS");
+    return 0;
+}
+
+static void trim_utf8_marks(char *s) {
+    if (!s) return;
+    char *p = s;
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ':' || c == '|') {
+            p++;
+        } else if (c == 0xE3 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0x80) {
+            p += 3; /* U+3000 */
+        } else if (c == 0xEF && (unsigned char)p[1] == 0xBC && (unsigned char)p[2] == 0x9A) {
+            p += 3; /* ： */
+        } else if (c == 0xE2 && (unsigned char)p[1] == 0x94 &&
+                   ((unsigned char)p[2] == 0x82 || (unsigned char)p[2] == 0x81)) {
+            p += 3; /* │ or ━ */
+        } else if (c == 0xE2 && (unsigned char)p[1] == 0x87 && (unsigned char)p[2] == 0x92) {
+            p += 3; /* ⇒ */
+        } else {
+            break;
+        }
+    }
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t len = strlen(s);
+    while (len > 0) {
+        unsigned char c = (unsigned char)s[len - 1];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ':' || c == '|') {
+            s[--len] = '\0';
+        } else if (len >= 3 && (unsigned char)s[len - 3] == 0xE3 &&
+                   (unsigned char)s[len - 2] == 0x80 && (unsigned char)s[len - 1] == 0x80) {
+            len -= 3; s[len] = '\0';
+        } else if (len >= 3 && (unsigned char)s[len - 3] == 0xEF &&
+                   (unsigned char)s[len - 2] == 0xBC && (unsigned char)s[len - 1] == 0x9A) {
+            len -= 3; s[len] = '\0';
+        } else if (len >= 3 && (unsigned char)s[len - 3] == 0xE2 &&
+                   (unsigned char)s[len - 2] == 0x94 &&
+                   ((unsigned char)s[len - 1] == 0x82 || (unsigned char)s[len - 1] == 0x81)) {
+            len -= 3; s[len] = '\0';
+        } else if (len >= 3 && (unsigned char)s[len - 3] == 0xE2 &&
+                   (unsigned char)s[len - 2] == 0x87 && (unsigned char)s[len - 1] == 0x92) {
+            len -= 3; s[len] = '\0';
+        } else {
+            break;
+        }
+    }
+}
+
+/* --- Shiori title folding, subtitle stripping & scoring --- */
+
+static uint32_t utf8_next_cp(const char **pp) {
+    const unsigned char *p = (const unsigned char *)(*pp);
+    if (!*p) return 0;
+    if (*p < 0x80) {
+        *pp += 1;
+        return *p;
+    } else if ((*p & 0xE0) == 0xC0 && p[1]) {
+        uint32_t cp = ((uint32_t)(p[0] & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+        *pp += 2;
+        return cp;
+    } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+        uint32_t cp = ((uint32_t)(p[0] & 0x0F) << 12) |
+                      ((uint32_t)(p[1] & 0x3F) << 6) |
+                      (uint32_t)(p[2] & 0x3F);
+        *pp += 3;
+        return cp;
+    } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+        uint32_t cp = ((uint32_t)(p[0] & 0x07) << 18) |
+                      ((uint32_t)(p[1] & 0x3F) << 12) |
+                      ((uint32_t)(p[2] & 0x3F) << 6) |
+                      (uint32_t)(p[3] & 0x3F);
+        *pp += 4;
+        return cp;
+    }
+    *pp += 1;
+    return '?';
+}
+
+static size_t utf8_char_count(const char *s) {
+    size_t n = 0;
+    const char *p = s;
+    while (*p) {
+        (void)utf8_next_cp(&p);
+        n++;
+    }
+    return n;
+}
+
+static void shiori_fold(const char *text, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!text) return;
+    size_t j = 0;
+    int depth = 0;
+    const char *p = text;
+    while (*p && j + 4 < cap) {
+        uint32_t cp = utf8_next_cp(&p);
+        if (cp >= 0xFF01 && cp <= 0xFF5E) cp -= 0xFEE0;
+        if (cp == '(' || cp == 0xFF08 || cp == 0x3010 || cp == 0xFF3B || cp == '[') {
+            depth++;
+            continue;
+        }
+        if (cp == ')' || cp == 0xFF09 || cp == 0x3011 || cp == 0xFF3D || cp == ']') {
+            if (depth > 0) depth--;
+            continue;
+        }
+        if (depth > 0) continue;
+        if (cp < 0x80) {
+            if (isalnum((int)cp)) {
+                out[j++] = (char)tolower((int)cp);
+            }
+        } else if ((cp >= 0x3040 && cp <= 0x30FF) ||
+                   (cp >= 0x3400 && cp <= 0x9FFF) ||
+                   cp == 0x3005 || cp == 0x30FC) {
+            j = append_utf8_cp(out, j, cap, cp);
+        }
+    }
+    out[j] = '\0';
+
+    static const char *const noise[] = {
+        "pc\xE7\x89\x88",                                         /* pc版 */
+        "steam\xE7\x89\x88\xE5\xAF\xBE\xE5\xBF\x9C",             /* steam版対応 */
+        "steam\xE7\x89\x88",                                      /* steam版 */
+        "forwindowspc",
+        "windows\xE7\x89\x88",                                    /* windows版 */
+        "dl\xE7\x89\x88",                                         /* dl版 */
+        "\xE3\x83\x91\xE3\x83\x83\xE3\x82\xB1\xE3\x83\xBC\xE3\x82\xB8\xE7\x89\x88", /* パッケージ版 */
+        "\xE9\x80\x9A\xE5\xB8\xB8\xE7\x89\x88",                   /* 通常版 */
+        "\xE5\xAE\x8C\xE5\x85\xA8\xE7\x89\x88"                    /* 完全版 */
+    };
+    size_t ol = strlen(out);
+    for (size_t i = 0; i < sizeof(noise) / sizeof(noise[0]); ++i) {
+        size_t nl = strlen(noise[i]);
+        if (ol > nl && strcmp(out + ol - nl, noise[i]) == 0) {
+            out[ol - nl] = '\0';
+            ol -= nl;
+        }
+    }
+}
+
+static void shiori_head(const char *text, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!text) return;
+    const char *cut = text + strlen(text);
+    static const char *const seps[] = {
+        "\xE3\x80\x9C", /* 〜 */
+        "\xEF\xBD\x9E", /* ～ */
+        "\xE2\x80\x95", /* ― */
+        "~",
+        " -"
+    };
+    for (size_t i = 0; i < sizeof(seps) / sizeof(seps[0]); ++i) {
+        const char *f = strstr(text, seps[i]);
+        if (f && f < cut) cut = f;
+    }
+    char sub[256];
+    size_t slen = (size_t)(cut - text);
+    if (slen >= sizeof(sub)) slen = sizeof(sub) - 1;
+    memcpy(sub, text, slen);
+    sub[slen] = '\0';
+    shiori_fold(sub, out, cap);
+}
+
+static int shiori_score(const char *mine_raw, const char *cand_raw) {
+    if (!mine_raw || !mine_raw[0] || !cand_raw || !cand_raw[0]) return 0;
+    char mine[256], full[256], mine_s[256], full_s[256];
+    shiori_fold(mine_raw, mine, sizeof(mine));
+    shiori_fold(cand_raw, full, sizeof(full));
+    if (!mine[0] || !full[0]) return 0;
+    if (strcmp(mine, full) == 0) return 100;
+
+    shiori_head(mine_raw, mine_s, sizeof(mine_s));
+    shiori_head(cand_raw, full_s, sizeof(full_s));
+    if (mine_s[0] && strcmp(mine_s, full_s) == 0 && utf8_char_count(mine_s) >= 2) return 90;
+
+    size_t ml = strlen(mine), fl = strlen(full);
+    if (fl >= ml && strncmp(full, mine, ml) == 0 && utf8_char_count(mine) >= 4) return 70;
+    if (ml >= fl && strncmp(mine, full, fl) == 0 && utf8_char_count(full) >= 4) return 60;
+    return 0;
+}
+
+/* --- Structured walkthrough steps & Shiori POST /translate_a/t translator --- */
+
+typedef enum WtStepKind {
+    WT_STEP_ROUTE   = 0,
+    WT_STEP_HEADING = 1,
+    WT_STEP_CHOICE  = 2,
+    WT_STEP_SAVE    = 3,
+    WT_STEP_ENDING  = 4,
+    WT_STEP_NOTE    = 5
+} WtStepKind;
+
+typedef struct WtRawStep {
+    uint8_t kind;
+    char text[256];
+} WtRawStep;
+
+static int wt_add_step(WtRawStep *steps, int *count, int max_steps, uint8_t kind, const char *text) {
+    if (!steps || !count || *count >= max_steps || !text || !text[0]) return 0;
+    steps[*count].kind = kind;
+    copy_str(steps[*count].text, sizeof(steps[*count].text), text);
+    (*count)++;
+    return 1;
+}
+
+static int parse_translate_t_array(const char *json, char **out_items, int expected) {
+    if (!json || !out_items || expected <= 0) return 0;
+    const char *p = json;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '[') return 0;
+    p++;
+    int idx = 0;
+    while (*p && idx < expected) {
+        while (*p == ' ' || *p == ',' || *p == '\r' || *p == '\n' || *p == '\t') p++;
+        if (*p == ']' || !*p) break;
+        int wrapped_arr = 0;
+        if (*p == '[') {
+            wrapped_arr = 1;
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        if (*p == '"') {
+            p++;
+            char *s = json_dup_unescaped_str(p);
+            out_items[idx++] = s;
+            while (*p) {
+                if (*p == '\\' && p[1]) { p += 2; continue; }
+                if (*p == '"') { p++; break; }
+                p++;
+            }
+        } else {
+            break;
+        }
+        if (wrapped_arr) {
             int depth = 1;
             bool in_str = false;
             while (*p && depth > 0) {
@@ -1759,589 +2046,760 @@ static int translate_ja_batch_to_en(const char *ja_text, char *en_out, size_t en
                 }
                 p++;
             }
-            while (*p == ' ' || *p == ',' || *p == '\r' || *p == '\n') p++;
         }
     }
-    en_out[out_len] = '\0';
-    free(resp);
-    return out_len > 0;
+    return idx;
 }
 
-static int seiya_is_boilerplate(const char *line) {
-    if (!line || !line[0]) return 1;
-    static const char *const skip[] = {
-        "FANZA", "Amazon", "DMM", "DLsite", "Getchu", "げっちゅ",
-        "\xE8\xAA\xA0\xE4\xB9\x9F\xE3\x81\xAE\xE9\x83\xA8\xE5\xB1\x8B", /* 誠也の部屋 */
-        "\xE6\x94\xBB\xE7\x95\xA5\xE4\xB8\x80\xE8\xA6\xA7",             /* 攻略一覧 */
-        "\xE3\x83\x93\xE3\x82\xB8\xE3\x83\xA5\xE3\x82\xA2\xE3\x83\xAB\xE3\x82\xA2\xE3\x83\xBC\xE3\x82\xAB\xE3\x82\xA4\xE3\x83\xB4", /* ビジュアルアーカイヴ */
-        "\xE3\x83\x80\xE3\x82\xA6\xE3\x83\xB3\xE3\x83\xAD\xE3\x83\xBC\xE3\x83\x89\xE8\xB2\xA9\xE5\xA3\xB2", /* ダウンロード販売 */
-        "\xE5\x85\xAC\xE5\xBC\x8F\xE3\x82\xB5\xE3\x82\xA4\xE3\x83\x88", /* 公式サイト */
-        "\xE3\x83\x88\xE3\x83\x83\xE3\x83\x97\xE3\x83\x9A\xE3\x83\xBC\xE3\x82\xB8", /* トップページ */
-        "\xE6\x9B\xB4\xE6\x96\xB0\xE5\xB1\xA5\xE6\xAD\xB4",             /* 更新履歴 */
-        "\xE6\x8E\xB2\xE7\xA4\xBA\xE6\x9D\xBF",                         /* 掲示板 */
-        "\xE3\x83\xA1\xE3\x83\xBC\xE3\x83\xAB",                         /* メール */
-        "Twitter", "Copyright", "copyright", "TOP", "HOME", "http://", "https://",
-        "\xE2\x94\x81\xE2\x94\x81", /* ━━ */
-        "\xE2\x94\x80\xE2\x94\x80", /* ── */
-        "\xEF\xBC\x9D\xEF\xBC\x9D", /* ＝＝ */
-        "---", "===", "***"
-    };
-    for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); ++i) {
-        if (strstr(line, skip[i])) return 1;
-    }
-    return 0;
-}
+static void translate_steps_ja_to_en(SDL_Renderer *ren, WtRawStep *steps, int step_count) {
+    if (!steps || step_count <= 0) return;
 
-static int seiya_is_header_line(const char *line) {
-    if (!line || strlen(line) > 120) return 0;
-    if (strncmp(line, "\xE3\x80\x90", 3) == 0 || /* 【 */
-        strncmp(line, "\xE2\x96\xA0", 3) == 0 || /* ■ */
-        strncmp(line, "\xE2\x97\x86", 3) == 0 || /* ◆ */
-        strncmp(line, "\xE2\x98\x85", 3) == 0 || /* ★ */
-        strncmp(line, "\xE2\x98\x86", 3) == 0 || /* ☆ */
-        strncmp(line, "\xE2\x96\xBC", 3) == 0 || /* ▼ */
-        strncmp(line, "\xE2\x97\x8F", 3) == 0 || /* ● */
-        strncmp(line, "\xE2\x96\xA1", 3) == 0 || /* □ */
-        strncmp(line, "\xE2\x97\x8E", 3) == 0) { /* ◎ */
-        return 1;
+    int *uniq_idx = (int *)malloc((size_t)step_count * sizeof(int));
+    char **en_map = (char **)calloc((size_t)step_count, sizeof(char *));
+    if (!uniq_idx || !en_map) {
+        free(uniq_idx);
+        free(en_map);
+        return;
     }
-    if (strlen(line) < 72 &&
-        (strstr(line, "\xE3\x83\xAB\xE3\x83\xBC\xE3\x83\x88") || /* ルート */
-         strstr(line, "\xE3\x82\xA8\xE3\x83\xB3\xE3\x83\x89") || /* エンド */
-         strstr(line, "END") || strstr(line, "End"))) {
-        return 1;
-    }
-    return 0;
-}
 
-static void trim_utf8_spaces(char *s) {
-    if (!s) return;
-    char *p = s;
-    while (*p) {
-        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
-            p++;
-        } else if ((unsigned char)p[0] == 0xE3 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0x80) {
-            p += 3; /* U+3000 fullwidth space */
-        } else {
-            break;
+    int uniq_count = 0;
+    for (int i = 0; i < step_count; ++i) {
+        if (!has_non_ascii(steps[i].text)) continue;
+        int dup = 0;
+        for (int u = 0; u < uniq_count; ++u) {
+            if (strcmp(steps[uniq_idx[u]].text, steps[i].text) == 0) {
+                dup = 1;
+                break;
+            }
         }
-    }
-    if (p != s) memmove(s, p, strlen(p) + 1);
-    size_t len = strlen(s);
-    while (len > 0) {
-        if (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n') {
-            s[--len] = '\0';
-        } else if (len >= 3 && (unsigned char)s[len - 3] == 0xE3 &&
-                   (unsigned char)s[len - 2] == 0x80 && (unsigned char)s[len - 1] == 0x80) {
-            len -= 3;
-            s[len] = '\0';
-        } else {
-            break;
-        }
-    }
-}
-
-static int seiya_extract_lines(const char *utf8_html,
-                               char (*lines)[256],
-                               uint8_t *is_hdr,
-                               int max_lines) {
-    if (!utf8_html || !lines || !is_hdr || max_lines <= 0) return 0;
-    const char *p = ci_strstr(utf8_html, "<body");
-    if (p) {
-        const char *gt = strchr(p, '>');
-        if (gt) p = gt + 1;
-    } else {
-        p = utf8_html;
+        if (!dup) uniq_idx[uniq_count++] = i;
     }
 
-    char cur[512];
-    size_t clen = 0;
-    int count = 0;
+    if (uniq_count > 0) {
+        const int batch_max_lines = 55;
+        const size_t batch_max_chars = 2600;
+        int est_batches = (uniq_count + batch_max_lines - 1) / batch_max_lines;
+        if (est_batches < 1) est_batches = 1;
+        int bnum = 0;
 
-    while (*p && count < max_lines) {
-        if (*p == '<') {
-            if (ci_starts_with(p, "<script")) {
-                const char *cl = ci_strstr(p, "</script>");
-                p = cl ? cl + 9 : p + strlen(p);
-                continue;
-            }
-            if (ci_starts_with(p, "<style")) {
-                const char *cl = ci_strstr(p, "</style>");
-                p = cl ? cl + 8 : p + strlen(p);
-                continue;
-            }
-            if (ci_starts_with(p, "<!--")) {
-                const char *cl = strstr(p, "-->");
-                p = cl ? cl + 3 : p + strlen(p);
-                continue;
-            }
-            int flush = (ci_starts_with(p, "<br") || ci_starts_with(p, "</p") ||
-                         ci_starts_with(p, "</div") || ci_starts_with(p, "</tr") ||
-                         ci_starts_with(p, "</td") || ci_starts_with(p, "</th") ||
-                         ci_starts_with(p, "</li") || ci_starts_with(p, "<hr") ||
-                         ci_starts_with(p, "</h1") || ci_starts_with(p, "</h2") ||
-                         ci_starts_with(p, "</h3") || ci_starts_with(p, "</h4") ||
-                         ci_starts_with(p, "<p>") || ci_starts_with(p, "<tr") ||
-                         ci_starts_with(p, "<td") || ci_starts_with(p, "<th"));
-            const char *gt = strchr(p, '>');
-            p = gt ? gt + 1 : p + strlen(p);
-            if (flush && clen > 0) {
-                cur[clen] = '\0';
-                decode_html_entities(cur);
-                trim_utf8_spaces(cur);
-                if (strlen(cur) >= 2 && !seiya_is_boilerplate(cur)) {
-                    is_hdr[count] = (uint8_t)seiya_is_header_line(cur);
-                    copy_str(lines[count], 256, cur);
-                    count++;
+        char *post_body = (char *)malloc(16384);
+        char *enc = (char *)malloc(1024);
+        char **res_arr = (char **)calloc((size_t)batch_max_lines, sizeof(char *));
+
+        if (post_body && enc && res_arr) {
+            int u = 0;
+            while (u < uniq_count) {
+                int b_start = u;
+                size_t blen = 0;
+                post_body[0] = '\0';
+                while (u < uniq_count && (u - b_start) < batch_max_lines) {
+                    url_encode_utf8(steps[uniq_idx[u]].text, enc, 1024);
+                    size_t elen = strlen(enc);
+                    if (blen > 0 && blen + elen + 4 > batch_max_chars) break;
+                    if (blen > 0) post_body[blen++] = '&';
+                    post_body[blen++] = 'q';
+                    post_body[blen++] = '=';
+                    memcpy(post_body + blen, enc, elen);
+                    blen += elen;
+                    post_body[blen] = '\0';
+                    u++;
                 }
-                clen = 0;
-            }
-        } else {
-            char c = *p++;
-            if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-            if (clen + 2 < sizeof(cur)) {
-                cur[clen++] = c;
+                int b_cnt = u - b_start;
+                bnum++;
+
+                char prog[96];
+                snprintf(prog, sizeof(prog), "TRANSLATING SEIYA-SAIGA (%d/%d)...",
+                         bnum, est_batches < bnum ? bnum : est_batches);
+                draw_busy_banner(ren, "IMPORTING WALKTHROUGH", prog);
+
+                char *resp = NULL;
+                long code = 0;
+                char err[128] = "";
+                if (library_http_request("https://translate.googleapis.com/translate_a/t?client=gtx&sl=ja&tl=en",
+                                         "POST_FORM", post_body, NULL, &resp, &code, err, sizeof(err)) &&
+                    code >= 200 && code < 300 && resp) {
+                    memset(res_arr, 0, (size_t)b_cnt * sizeof(char *));
+                    int got = parse_translate_t_array(resp, res_arr, b_cnt);
+                    for (int k = 0; k < got; ++k) {
+                        if (res_arr[k] && res_arr[k][0]) {
+                            en_map[b_start + k] = res_arr[k];
+                        } else {
+                            free(res_arr[k]);
+                        }
+                    }
+                }
+                free(resp);
             }
         }
-    }
-    if (clen > 0 && count < max_lines) {
-        cur[clen] = '\0';
-        decode_html_entities(cur);
-        trim_utf8_spaces(cur);
-        if (strlen(cur) >= 2 && !seiya_is_boilerplate(cur)) {
-            is_hdr[count] = (uint8_t)seiya_is_header_line(cur);
-            copy_str(lines[count], 256, cur);
-            count++;
+        free(res_arr);
+        free(enc);
+        free(post_body);
+
+        for (int i = 0; i < step_count; ++i) {
+            if (!has_non_ascii(steps[i].text)) continue;
+            for (int u = 0; u < uniq_count; ++u) {
+                if (en_map[u] && strcmp(steps[uniq_idx[u]].text, steps[i].text) == 0) {
+                    copy_str(steps[i].text, sizeof(steps[i].text), en_map[u]);
+                    break;
+                }
+            }
         }
+        for (int u = 0; u < uniq_count; ++u) free(en_map[u]);
     }
-    return count;
+
+    free(en_map);
+    free(uniq_idx);
 }
 
-static int translate_and_write_guide(SDL_Renderer *ren,
-                                     char (*lines)[256],
-                                     const uint8_t *is_hdr,
-                                     int line_count,
-                                     const char *cache_path) {
-    if (!lines || !is_hdr || line_count <= 0 || !cache_path) return 0;
+static int write_steps_to_cache(const WtRawStep *steps, int step_count, const char *cache_path) {
+    if (!steps || step_count <= 0 || !cache_path) return 0;
     FILE *fp = fopen(cache_path, "wb");
     if (!fp) return 0;
-
     int written = 0;
-    const int batch_max_lines = 14;
-    const size_t batch_max_bytes = 820;
-    int total_batches = (line_count + batch_max_lines - 1) / batch_max_lines;
-    if (total_batches < 1) total_batches = 1;
-    int batch_num = 0;
-
-    char ja_buf[1400];
-    char en_buf[4096];
-
-    int i = 0;
-    while (i < line_count && written < WT_MAX_LINES) {
-        int b_start = i;
-        size_t jlen = 0;
-        ja_buf[0] = '\0';
-        while (i < line_count && (i - b_start) < batch_max_lines) {
-            size_t ll = strlen(lines[i]);
-            if (jlen > 0 && jlen + ll + 2 > batch_max_bytes) break;
-            if (jlen > 0) ja_buf[jlen++] = '\n';
-            memcpy(ja_buf + jlen, lines[i], ll);
-            jlen += ll;
-            ja_buf[jlen] = '\0';
-            i++;
+    for (int i = 0; i < step_count && written < WT_MAX_LINES; ++i) {
+        char line[256];
+        copy_str(line, sizeof(line), steps[i].text);
+        normalize_utf8_ascii(line);
+        trim_utf8_marks(line);
+        if (!line[0]) continue;
+        switch (steps[i].kind) {
+            case WT_STEP_ROUTE:
+            case WT_STEP_HEADING:
+                fprintf(fp, "## %s\n", line);
+                break;
+            case WT_STEP_SAVE:
+                fprintf(fp, "- [SAVE] %s\n", line);
+                break;
+            case WT_STEP_ENDING:
+                fprintf(fp, "- [END] %s\n", line);
+                break;
+            case WT_STEP_NOTE:
+                fprintf(fp, "- (%s)\n", line);
+                break;
+            case WT_STEP_CHOICE:
+            default:
+                fprintf(fp, "- %s\n", line);
+                break;
         }
-        int b_cnt = i - b_start;
-        batch_num++;
-
-        char prog[96];
-        snprintf(prog, sizeof(prog), "TRANSLATING SEIYA-SAIGA (%d/%d)...", batch_num,
-                 total_batches < batch_num ? batch_num : total_batches);
-        draw_busy_banner(ren, "IMPORTING WALKTHROUGH", prog);
-
-        int ok = 0;
-        if (has_japanese_utf8(ja_buf)) {
-            ok = translate_ja_batch_to_en(ja_buf, en_buf, sizeof(en_buf));
-        } else {
-            copy_str(en_buf, sizeof(en_buf), ja_buf);
-            ok = 1;
-        }
-
-        if (ok && en_buf[0]) {
-            normalize_utf8_ascii(en_buf);
-            char *lp = en_buf;
-            int k = 0;
-            while (lp && *lp && written < WT_MAX_LINES) {
-                char *nl = strchr(lp, '\n');
-                if (nl) *nl = '\0';
-                while (*lp == ' ' || *lp == '\r') lp++;
-                size_t ll = strlen(lp);
-                while (ll > 0 && (lp[ll - 1] == ' ' || lp[ll - 1] == '\r')) lp[--ll] = '\0';
-                if (ll >= 1) {
-                    int hdr = (k < b_cnt) ? is_hdr[b_start + k] : 0;
-                    if (hdr) {
-                        fprintf(fp, "## %s\n", lp);
-                    } else {
-                        fprintf(fp, "- %s\n", lp);
-                    }
-                    written++;
-                }
-                k++;
-                lp = nl ? nl + 1 : NULL;
-            }
-        } else {
-            /* Fallback: emit ASCII-normalized original if translate timed out */
-            for (int k = 0; k < b_cnt && written < WT_MAX_LINES; ++k) {
-                char tmp[256];
-                copy_str(tmp, sizeof(tmp), lines[b_start + k]);
-                normalize_utf8_ascii(tmp);
-                if (tmp[0]) {
-                    fprintf(fp, "%s %s\n", is_hdr[b_start + k] ? "##" : "-", tmp);
-                    written++;
-                }
-            }
-        }
+        written++;
     }
-
     fclose(fp);
     return written;
 }
 
-static void extract_jp_core(const char *jp, char *out, size_t cap) {
-    if (!out || cap == 0) return;
+/* --- Shiori's exact Seiya-Saiga <table> / #ccffff / checkbox / color parser --- */
+
+static int color_is_red(const char *color) {
+    if (!color || !color[0]) return 0;
+    if (ci_starts_with(color, "red")) return 1;
+    const char *h = (*color == '#') ? color + 1 : color;
+    if (strlen(h) == 6 && isxdigit((unsigned char)h[0]) && isxdigit((unsigned char)h[1]) &&
+        isxdigit((unsigned char)h[2]) && isxdigit((unsigned char)h[3]) &&
+        isxdigit((unsigned char)h[4]) && isxdigit((unsigned char)h[5])) {
+        char r[3] = { h[0], h[1], 0 }, g[3] = { h[2], h[3], 0 }, b[3] = { h[4], h[5], 0 };
+        long rv = strtol(r, NULL, 16), gv = strtol(g, NULL, 16), bv = strtol(b, NULL, 16);
+        return rv >= 0xC0 && gv <= 0x40 && bv <= 0x40;
+    }
+    return 0;
+}
+
+static int color_is_blue(const char *color) {
+    if (!color || !color[0]) return 0;
+    char lc[32];
+    size_t i = 0;
+    for (; color[i] && i + 1 < sizeof(lc); ++i) lc[i] = (char)tolower((unsigned char)color[i]);
+    lc[i] = '\0';
+    return strcmp(lc, "#0000ff") == 0 || strcmp(lc, "#0000cc") == 0 ||
+           strcmp(lc, "#0033ff") == 0 || strcmp(lc, "blue") == 0;
+}
+
+static void extract_tag_attr(const char *tag, const char *attr, char *out, size_t cap) {
     out[0] = '\0';
-    if (!jp || !jp[0]) return;
+    char pat[40];
+    snprintf(pat, sizeof(pat), "%s=", attr);
+    const char *p = ci_strstr(tag, pat);
+    if (!p) return;
+    p += strlen(pat);
+    char q = (*p == '"' || *p == '\'') ? *p++ : '\0';
     size_t j = 0;
-    const char *p = jp;
-    while (*p && j + 4 < cap) {
-        /* Stop at subtitle delimiters: ~, -, :, (, ～, 〜, －, ―, ：, （ */
-        if (*p == '~' || *p == ':' || *p == '(' || *p == '[') break;
-        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBD && (unsigned char)p[2] == 0x9E) break; /* ～ */
-        if ((unsigned char)p[0] == 0xE3 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0x9C) break; /* 〜 */
-        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBC && (unsigned char)p[2] == 0x9A) break; /* ： */
-        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBC && (unsigned char)p[2] == 0x88) break; /* （ */
-        if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0x95) break; /* ― */
-        if (*p == ' ' && p[1] == '-') break;
+    while (*p && ((q && *p != q) || (!q && *p != ' ' && *p != '>' && *p != ';')) && j + 1 < cap) {
         out[j++] = *p++;
     }
     out[j] = '\0';
-    trim_utf8_spaces(out);
 }
 
-static int slug_contains_word(const char *slug, const char *word) {
-    if (!slug || !word || strlen(word) < 3) return 0;
-    return ci_strstr(slug, word) != NULL;
+typedef struct SeiyaCell {
+    int is_header;
+    char header_text[160];
+    WtRawStep *steps;
+    int step_count;
+    int step_cap;
+    int has_choice_or_end;
+} SeiyaCell;
+
+static void seiya_cell_add_step(SeiyaCell *cell, uint8_t kind, const char *text) {
+    if (!cell || !text || !text[0]) return;
+    if (cell->step_count >= cell->step_cap) {
+        int ncap = cell->step_cap ? cell->step_cap * 2 : 32;
+        if (ncap > 512) ncap = 512;
+        if (cell->step_count >= ncap) return;
+        WtRawStep *ns = (WtRawStep *)realloc(cell->steps, (size_t)ncap * sizeof(WtRawStep));
+        if (!ns) return;
+        cell->steps = ns;
+        cell->step_cap = ncap;
+    }
+    cell->steps[cell->step_count].kind = kind;
+    copy_str(cell->steps[cell->step_count].text, sizeof(cell->steps[cell->step_count].text), text);
+    cell->step_count++;
+    if (kind == WT_STEP_CHOICE || kind == WT_STEP_ENDING) cell->has_choice_or_end = 1;
 }
 
-static int seiya_find_game_url(const char *index_utf8,
-                               const char *jp_title,
-                               const char *en_title,
-                               const char *game_key,
-                               char *url_out,
-                               size_t url_cap) {
-    if (!index_utf8 || !url_out || url_cap < 32) return 0;
-    url_out[0] = '\0';
+static void seiya_cell_free(SeiyaCell *c) {
+    if (!c) return;
+    free(c->steps);
+    memset(c, 0, sizeof(*c));
+}
 
-    char jp_core[192] = "";
-    extract_jp_core(jp_title, jp_core, sizeof(jp_core));
+static void seiya_parse_cell_html(const char *html, size_t html_len, SeiyaCell *cell) {
+    char color_stack[16][24];
+    int cdepth = 0;
+    int has_checkbox = 0;
+    int in_label = 0;
+    int label_has_choice = 0;
 
-    /* Collect lowercase alphanumeric keywords from en_title & game_key */
-    char words[12][32];
-    int nwords = 0;
-    const char *srcs[2] = { game_key, en_title };
-    for (int s = 0; s < 2; ++s) {
-        const char *p = srcs[s];
-        if (!p) continue;
-        while (*p && nwords < 12) {
-            while (*p && !isalnum((unsigned char)*p)) p++;
-            if (!*p) break;
-            char w[32];
-            size_t wl = 0;
-            while (*p && isalnum((unsigned char)*p) && wl + 1 < sizeof(w)) {
-                w[wl++] = (char)tolower((unsigned char)*p++);
+    char line_buf[512];
+    size_t llen = 0;
+    char line_color[24] = "";
+
+    const char *p = html;
+    const char *end = html + html_len;
+
+    while (p <= end) {
+        int flush = (p == end);
+        int next_is_label_end = 0;
+        if (p < end && *p == '<') {
+            const char *gt = strchr(p, '>');
+            if (!gt || gt >= end) { p = end; flush = 1; }
+            else {
+                char tag[256];
+                size_t tlen = (size_t)(gt - p);
+                if (tlen >= sizeof(tag)) tlen = sizeof(tag) - 1;
+                memcpy(tag, p, tlen);
+                tag[tlen] = '\0';
+
+                if (ci_starts_with(tag, "<br") || ci_starts_with(tag, "</p") ||
+                    ci_starts_with(tag, "</div") || ci_starts_with(tag, "</li") ||
+                    ci_starts_with(tag, "<hr")) {
+                    flush = 1;
+                } else if (ci_starts_with(tag, "<input") && ci_strstr(tag, "checkbox")) {
+                    has_checkbox = 1;
+                } else if (ci_starts_with(tag, "<label")) {
+                    in_label = 1;
+                    label_has_choice = 0;
+                } else if (ci_starts_with(tag, "</label")) {
+                    flush = 1;
+                    next_is_label_end = 1;
+                } else if (ci_starts_with(tag, "<font")) {
+                    char col[24];
+                    extract_tag_attr(tag, "color", col, sizeof(col));
+                    if (cdepth < 16) copy_str(color_stack[cdepth++], 24, col);
+                } else if (ci_starts_with(tag, "</font")) {
+                    if (cdepth > 0) cdepth--;
+                } else if (ci_starts_with(tag, "<span")) {
+                    char col[24] = "";
+                    const char *cp = ci_strstr(tag, "color:");
+                    if (cp) {
+                        cp += 6;
+                        while (*cp == ' ') cp++;
+                        size_t k = 0;
+                        while (*cp && *cp != ';' && *cp != '"' && *cp != '\'' && *cp != ' ' && k + 1 < sizeof(col)) {
+                            col[k++] = *cp++;
+                        }
+                        col[k] = '\0';
+                    }
+                    if (cdepth < 16) copy_str(color_stack[cdepth++], 24, col);
+                } else if (ci_starts_with(tag, "</span")) {
+                    if (cdepth > 0) cdepth--;
+                }
+                p = gt + 1;
             }
-            w[wl] = '\0';
-            if (wl >= 3 && strcmp(w, "the") != 0 && strcmp(w, "and") != 0 &&
-                strcmp(w, "for") != 0 && strcmp(w, "with") != 0 && strcmp(w, "edition") != 0) {
-                copy_str(words[nwords++], 32, w);
+        } else if (p < end) {
+            char c = *p++;
+            if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+            if (llen == 0 && cdepth > 0 && color_stack[cdepth - 1][0]) {
+                copy_str(line_color, sizeof(line_color), color_stack[cdepth - 1]);
             }
+            if (llen + 2 < sizeof(line_buf)) line_buf[llen++] = c;
+            continue;
+        }
+
+        if (flush) {
+            if (llen > 0) {
+                line_buf[llen] = '\0';
+                decode_html_entities(line_buf);
+                trim_utf8_marks(line_buf);
+                if (line_buf[0]) {
+                    if (cell->is_header) {
+                        if (cell->header_text[0]) {
+                            size_t hl = strlen(cell->header_text);
+                            if (hl + 2 < sizeof(cell->header_text)) {
+                                cell->header_text[hl++] = ' ';
+                                copy_str(cell->header_text + hl, sizeof(cell->header_text) - hl, line_buf);
+                            }
+                        } else {
+                            copy_str(cell->header_text, sizeof(cell->header_text), line_buf);
+                        }
+                    } else if (has_checkbox) {
+                        seiya_cell_add_step(cell, WT_STEP_CHOICE, line_buf);
+                        has_checkbox = 0;
+                        if (in_label) label_has_choice = 1;
+                    } else if (in_label && label_has_choice && cell->step_count > 0 &&
+                               cell->steps[cell->step_count - 1].kind == WT_STEP_CHOICE) {
+                        char *prev = cell->steps[cell->step_count - 1].text;
+                        size_t pl = strlen(prev);
+                        if (pl + strlen(line_buf) + 4 < 256) {
+                            snprintf(prev + pl, 256 - pl, " (%s)", line_buf);
+                        }
+                    } else if (color_is_blue(line_color)) {
+                        seiya_cell_add_step(cell, WT_STEP_ENDING, line_buf);
+                    } else if (color_is_red(line_color) || strncmp(line_buf, "\xE2\x97\x86", 3) == 0) { /* ◆ */
+                        seiya_cell_add_step(cell, WT_STEP_SAVE, line_buf);
+                    } else if (line_color[0] && strncmp(line_buf, "\xE2\x98\x85", 3) == 0) { /* ★ */
+                        seiya_cell_add_step(cell, WT_STEP_CHOICE, line_buf);
+                    } else if (!line_color[0] && strncmp(line_buf, "\xE2\x96\xA0", 3) == 0) { /* ■ */
+                        seiya_cell_add_step(cell, WT_STEP_HEADING, line_buf);
+                    } else {
+                        seiya_cell_add_step(cell, WT_STEP_NOTE, line_buf);
+                    }
+                }
+                llen = 0;
+                line_color[0] = '\0';
+            }
+            if (next_is_label_end) {
+                in_label = 0;
+                label_has_choice = 0;
+            }
+            if (p == end) break;
+        }
+    }
+}
+
+#define SEIYA_MAX_DEPTH 8
+#define SEIYA_MAX_COLS  8
+
+static int parse_seiya_shiori(const char *utf8_html, WtRawStep *out_steps, int max_steps) {
+    if (!utf8_html || !out_steps || max_steps <= 0) return 0;
+
+    typedef struct RowBuf {
+        int has_hdr;
+        int col_count;
+        SeiyaCell cols[SEIYA_MAX_COLS];
+    } RowBuf;
+
+    RowBuf *pending_hdr = (RowBuf *)calloc(SEIYA_MAX_DEPTH, sizeof(RowBuf));
+    RowBuf *cur_row = (RowBuf *)calloc(SEIYA_MAX_DEPTH, sizeof(RowBuf));
+    if (!pending_hdr || !cur_row) {
+        free(pending_hdr);
+        free(cur_row);
+        return 0;
+    }
+
+    int step_count = 0;
+    int tdepth = 0;
+    int in_cell_depth = 0;
+    int cur_cell_is_hdr = 0;
+    const char *cell_start = NULL;
+
+    const char *p = utf8_html;
+    while (*p && step_count < max_steps) {
+        if (*p != '<') { p++; continue; }
+        if (ci_starts_with(p, "<script")) {
+            const char *cl = ci_strstr(p, "</script>");
+            p = cl ? cl + 9 : p + strlen(p);
+            continue;
+        }
+        if (ci_starts_with(p, "<style")) {
+            const char *cl = ci_strstr(p, "</style>");
+            p = cl ? cl + 8 : p + strlen(p);
+            continue;
+        }
+        const char *gt = strchr(p, '>');
+        if (!gt) break;
+
+        if (ci_starts_with(p, "<table")) {
+            if (tdepth < SEIYA_MAX_DEPTH - 1) tdepth++;
+        } else if (ci_starts_with(p, "</table")) {
+            if (tdepth > 0) {
+                for (int c = 0; c < SEIYA_MAX_COLS; ++c) {
+                    seiya_cell_free(&pending_hdr[tdepth].cols[c]);
+                    seiya_cell_free(&cur_row[tdepth].cols[c]);
+                }
+                pending_hdr[tdepth].has_hdr = 0;
+                pending_hdr[tdepth].col_count = 0;
+                cur_row[tdepth].has_hdr = 0;
+                cur_row[tdepth].col_count = 0;
+                tdepth--;
+            }
+        } else if (ci_starts_with(p, "<tr")) {
+            if (tdepth > 0 && tdepth < SEIYA_MAX_DEPTH) {
+                for (int c = 0; c < SEIYA_MAX_COLS; ++c) seiya_cell_free(&cur_row[tdepth].cols[c]);
+                cur_row[tdepth].has_hdr = 0;
+                cur_row[tdepth].col_count = 0;
+            }
+        } else if ((ci_starts_with(p, "<td") || ci_starts_with(p, "<th")) &&
+                   (p[3] == '>' || p[3] == ' ' || p[3] == '\t' || p[3] == '\r' || p[3] == '\n')) {
+            if (tdepth > 0 && tdepth < SEIYA_MAX_DEPTH && !cell_start) {
+                char tag[256];
+                size_t tlen = (size_t)(gt - p);
+                if (tlen >= sizeof(tag)) tlen = sizeof(tag) - 1;
+                memcpy(tag, p, tlen);
+                tag[tlen] = '\0';
+                in_cell_depth = tdepth;
+                cur_cell_is_hdr = (ci_strstr(tag, "ccffff") != NULL);
+                cell_start = gt + 1;
+            }
+        } else if ((ci_starts_with(p, "</td") || ci_starts_with(p, "</th")) && cell_start && tdepth == in_cell_depth) {
+            RowBuf *rb = &cur_row[tdepth];
+            if (rb->col_count < SEIYA_MAX_COLS) {
+                SeiyaCell *cell = &rb->cols[rb->col_count++];
+                memset(cell, 0, sizeof(*cell));
+                cell->is_header = cur_cell_is_hdr;
+                if (cur_cell_is_hdr) rb->has_hdr = 1;
+                seiya_parse_cell_html(cell_start, (size_t)(p - cell_start), cell);
+            }
+            cell_start = NULL;
+        } else if (ci_starts_with(p, "</tr") && tdepth > 0 && tdepth < SEIYA_MAX_DEPTH) {
+            if (cell_start && tdepth == in_cell_depth) {
+                RowBuf *rb = &cur_row[tdepth];
+                if (rb->col_count < SEIYA_MAX_COLS) {
+                    SeiyaCell *cell = &rb->cols[rb->col_count++];
+                    memset(cell, 0, sizeof(*cell));
+                    cell->is_header = cur_cell_is_hdr;
+                    if (cur_cell_is_hdr) rb->has_hdr = 1;
+                    seiya_parse_cell_html(cell_start, (size_t)(p - cell_start), cell);
+                }
+                cell_start = NULL;
+            }
+            RowBuf *rb = &cur_row[tdepth];
+            RowBuf *ph = &pending_hdr[tdepth];
+            if (rb->has_hdr) {
+                for (int c = 0; c < SEIYA_MAX_COLS; ++c) seiya_cell_free(&ph->cols[c]);
+                *ph = *rb;
+                memset(rb, 0, sizeof(*rb));
+            } else if (ph->has_hdr && rb->col_count > 0) {
+                int ncols = rb->col_count < ph->col_count ? rb->col_count : ph->col_count;
+                for (int c = 0; c < ncols; ++c) {
+                    if (rb->cols[c].has_choice_or_end) {
+                        const char *rname = ph->cols[c].header_text[0] ? ph->cols[c].header_text : "Route";
+                        wt_add_step(out_steps, &step_count, max_steps, WT_STEP_ROUTE, rname);
+                        for (int s = 0; s < rb->cols[c].step_count && step_count < max_steps; ++s) {
+                            wt_add_step(out_steps, &step_count, max_steps,
+                                        rb->cols[c].steps[s].kind, rb->cols[c].steps[s].text);
+                        }
+                    }
+                }
+                for (int c = 0; c < SEIYA_MAX_COLS; ++c) {
+                    seiya_cell_free(&ph->cols[c]);
+                    seiya_cell_free(&rb->cols[c]);
+                }
+                ph->has_hdr = 0; ph->col_count = 0;
+                rb->has_hdr = 0; rb->col_count = 0;
+            }
+        }
+        p = gt + 1;
+    }
+
+    for (int d = 0; d < SEIYA_MAX_DEPTH; ++d) {
+        for (int c = 0; c < SEIYA_MAX_COLS; ++c) {
+            seiya_cell_free(&pending_hdr[d].cols[c]);
+            seiya_cell_free(&cur_row[d].cols[c]);
+        }
+    }
+    free(pending_hdr);
+    free(cur_row);
+
+    if (step_count == 0) {
+        const char *b = ci_strstr(utf8_html, "<body");
+        if (b) {
+            const char *gt = strchr(b, '>');
+            if (gt) b = gt + 1;
+        } else {
+            b = utf8_html;
+        }
+        SeiyaCell whole;
+        memset(&whole, 0, sizeof(whole));
+        seiya_parse_cell_html(b, strlen(b), &whole);
+        if (whole.has_choice_or_end) {
+            for (int s = 0; s < whole.step_count && step_count < max_steps; ++s) {
+                wt_add_step(out_steps, &step_count, max_steps, whole.steps[s].kind, whole.steps[s].text);
+            }
+        }
+        seiya_cell_free(&whole);
+    }
+    return step_count;
+}
+
+/* --- Shiori's exact NookGaming HTML parser --- */
+
+static int nook_is_prompt(const char *t) {
+    size_t len = strlen(t);
+    return len > 0 && t[len - 1] == ':' && utf8_char_count(t) <= 12;
+}
+
+static int nook_ends_route(const char *t) {
+    char tmp[128];
+    copy_str(tmp, sizeof(tmp), t);
+    size_t len = strlen(tmp);
+    while (len > 0 && (tmp[len - 1] == ':' || tmp[len - 1] == ' ')) tmp[--len] = '\0';
+    for (size_t i = 0; i < len; ++i) tmp[i] = (char)tolower((unsigned char)tmp[i]);
+    if (len >= 6 && strcmp(tmp + len - 6, "ending") == 0) return 1;
+    if (len >= 4 && strcmp(tmp + len - 4, " end") == 0) return 1;
+    if (len >= 5 && strcmp(tmp + len - 5, "route") == 0) return 1;
+    return 0;
+}
+
+static int parse_nook_shiori(const char *article_html, WtRawStep *out_steps, int max_steps) {
+    if (!article_html || !out_steps || max_steps <= 0) return 0;
+    const char *cut = strstr(article_html, "data-nook-review-card");
+    const char *end = cut ? cut : (article_html + strlen(article_html));
+
+    WtRawStep *route_buf = (WtRawStep *)malloc(256 * sizeof(WtRawStep));
+    if (!route_buf) return 0;
+    int r_count = 0;
+    int r_has_choice = 0;
+    char r_name[192] = "Walkthrough";
+    int out_count = 0;
+
+    const char *p = article_html;
+    while (p < end && out_count < max_steps) {
+        if (*p != '<') { p++; continue; }
+        if (ci_starts_with(p, "<script") || ci_starts_with(p, "<style") || ci_starts_with(p, "<svg")) {
+            const char *cl = ci_strstr(p, "</");
+            const char *gt = cl ? strchr(cl, '>') : NULL;
+            p = (gt && gt < end) ? gt + 1 : end;
+            continue;
+        }
+        const char *gt = strchr(p, '>');
+        if (!gt || gt >= end) break;
+
+        int tag_type = 0;
+        if ((p[1] == 'h' || p[1] == 'H') && p[2] >= '2' && p[2] <= '5' && (p[3] == '>' || p[3] == ' ')) {
+            tag_type = 1;
+        } else if ((p[1] == 'l' || p[1] == 'L') && (p[2] == 'i' || p[2] == 'I') && (p[3] == '>' || p[3] == ' ')) {
+            tag_type = 2;
+        } else if ((p[1] == 'p' || p[1] == 'P') && (p[2] == '>' || p[2] == ' ')) {
+            tag_type = 3;
+        }
+        p = gt + 1;
+        if (!tag_type) continue;
+
+        char text[1024];
+        size_t tlen = 0;
+        bool in_tag = false;
+        int saw_strong = 0;
+        int saw_plain_outside_strong = 0;
+        int strong_depth = 0;
+        while (p < end && tlen + 2 < sizeof(text)) {
+            if (*p == '<') {
+                if (p[1] == '/' &&
+                    ((tag_type == 1 && (p[2] == 'h' || p[2] == 'H')) ||
+                     (tag_type == 2 && (p[2] == 'l' || p[2] == 'L')) ||
+                     (tag_type == 3 && (p[2] == 'p' || p[2] == 'P')))) {
+                    const char *cl = strchr(p, '>');
+                    p = (cl && cl < end) ? cl + 1 : end;
+                    break;
+                }
+                if (ci_starts_with(p, "<br")) text[tlen++] = '\n';
+                else if (ci_starts_with(p, "<strong") || ci_starts_with(p, "<b>") || ci_starts_with(p, "<b ")) {
+                    strong_depth++; saw_strong = 1;
+                } else if (ci_starts_with(p, "</strong") || ci_starts_with(p, "</b")) {
+                    if (strong_depth > 0) strong_depth--;
+                }
+                in_tag = true;
+            } else if (*p == '>') {
+                in_tag = false;
+            } else if (!in_tag) {
+                char c = *p;
+                if (c == '\r' || c == '\t') c = ' ';
+                if (c > ' ' && strong_depth == 0) saw_plain_outside_strong = 1;
+                text[tlen++] = c;
+            }
+            p++;
+        }
+        text[tlen] = '\0';
+        decode_html_entities(text);
+
+        char *lp = text;
+        while (lp && *lp) {
+            char *nl = strchr(lp, '\n');
+            if (nl) *nl = '\0';
+            trim_utf8_marks(lp);
+            if (lp[0]) {
+                int bold_only = (tag_type == 3 && saw_strong && !saw_plain_outside_strong);
+                if (tag_type == 1 || (bold_only && nook_ends_route(lp) && utf8_char_count(lp) <= 60)) {
+                    if (r_has_choice && r_count > 0) {
+                        wt_add_step(out_steps, &out_count, max_steps, WT_STEP_ROUTE, r_name);
+                        for (int s = 0; s < r_count && out_count < max_steps; ++s) {
+                            wt_add_step(out_steps, &out_count, max_steps, route_buf[s].kind, route_buf[s].text);
+                        }
+                    }
+                    copy_str(r_name, sizeof(r_name), lp);
+                    r_count = 0;
+                    r_has_choice = 0;
+                } else if (tag_type == 2) {
+                    size_t ll = strlen(lp);
+                    uint8_t k = WT_STEP_CHOICE;
+                    if (lp[0] == '[' && lp[ll - 1] == ']') {
+                        k = ci_strstr(lp, "save") ? WT_STEP_SAVE : WT_STEP_HEADING;
+                    }
+                    if (k == WT_STEP_CHOICE) r_has_choice = 1;
+                    wt_add_step(route_buf, &r_count, 256, k, lp);
+                } else if (bold_only) {
+                    if (utf8_char_count(lp) <= 60 && !nook_is_prompt(lp)) {
+                        wt_add_step(route_buf, &r_count, 256, WT_STEP_HEADING, lp);
+                    } else if (!nook_is_prompt(lp)) {
+                        wt_add_step(route_buf, &r_count, 256, WT_STEP_NOTE, lp);
+                    }
+                } else {
+                    size_t ll = strlen(lp);
+                    if (lp[0] == '[' && lp[ll - 1] == ']') {
+                        uint8_t k = ci_strstr(lp, "save") ? WT_STEP_SAVE : WT_STEP_HEADING;
+                        wt_add_step(route_buf, &r_count, 256, k, lp);
+                    } else if (!nook_is_prompt(lp)) {
+                        wt_add_step(route_buf, &r_count, 256, WT_STEP_NOTE, lp);
+                    }
+                }
+            }
+            lp = nl ? nl + 1 : NULL;
         }
     }
 
-    /* Check common VN romaji slug aliases */
-    const char *alias1 = NULL, *alias2 = NULL;
-    char combo[512];
-    snprintf(combo, sizeof(combo), "%s %s", game_key ? game_key : "", en_title ? en_title : "");
-    if (ci_strstr(combo, "subahibi") || ci_strstr(combo, "subarashiki") || ci_strstr(combo, "wonderful everyday")) {
-        alias1 = "subahibi"; alias2 = "keroq/subahibi";
-    } else if (ci_strstr(combo, "sakura no uta") || ci_strstr(combo, "sakuuta") || ci_strstr(combo, "sakuranouta")) {
-        alias1 = "sakuuta"; alias2 = "sakuranouta";
-    } else if (ci_strstr(combo, "sakura no toki") || ci_strstr(combo, "sakutoki") || ci_strstr(combo, "sakuranotoki")) {
-        alias1 = "sakutoki"; alias2 = "sakuranotoki";
-    } else if (ci_strstr(combo, "h2o") && (ci_strstr(combo, "footprint") || strlen(combo) < 12)) {
-        alias1 = "h2o.html"; alias2 = "makura-soft/h2o";
+    if (r_has_choice && r_count > 0) {
+        wt_add_step(out_steps, &out_count, max_steps, WT_STEP_ROUTE, r_name);
+        for (int s = 0; s < r_count && out_count < max_steps; ++s) {
+            wt_add_step(out_steps, &out_count, max_steps, route_buf[s].kind, route_buf[s].text);
+        }
     }
+    free(route_buf);
+    return out_count;
+}
 
-    int best_score = 0;
-    char best_href[256] = "";
+/* --- Cached NookGaming & Seiya-Saiga index management (7-day TTL) --- */
 
-    const char *p = index_utf8;
+static int index_file_is_fresh(const char *path, long max_age_sec) {
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size < 128) return 0;
+    time_t now = time(NULL);
+    return (now - st.st_mtime) < max_age_sec;
+}
+
+static int ensure_seiya_index(SDL_Renderer *ren, char *idx_path, size_t cap, char *msg_out, size_t msg_cap) {
+    snprintf(idx_path, cap, "%s/seiya_index_v2.tsv", g_lib_dir);
+    if (index_file_is_fresh(idx_path, 7 * 86400L)) return 1;
+
+    draw_busy_banner(ren, "SEIYA-SAIGA INDEX", "DOWNLOADING MASTER INDEX (CACHED 7 DAYS)...");
+    char *raw = NULL;
+    long code = 0;
+    char final_url[512] = "";
+    if (!library_http_fetch_follow_meta("https://seiya-saiga.com/game/kouryaku.html",
+                                        &raw, &code, final_url, sizeof(final_url), msg_out, msg_cap)) {
+        return 0;
+    }
+    if (code < 200 || code >= 300 || !raw) {
+        free(raw);
+        snprintf(msg_out, msg_cap, "SEIYA INDEX HTTP %ld", code);
+        return 0;
+    }
+    char *utf8 = decode_html_to_utf8(raw);
+    free(raw);
+    if (!utf8) return 0;
+
+    FILE *fp = fopen(idx_path, "wb");
+    if (!fp) { free(utf8); return 0; }
+    int count = 0;
+    const char *p = utf8;
     while ((p = ci_strstr(p, "<a ")) != NULL) {
         const char *href = ci_strstr(p, "href=");
         const char *gt = strchr(p, '>');
         if (!href || !gt || href > gt) { p += 3; continue; }
         href += 5;
-        char quote = (*href == '"' || *href == '\'') ? *href++ : '\0';
+        char q = (*href == '"' || *href == '\'') ? *href++ : '\0';
         const char *he = href;
-        while (*he && ((quote && *he != quote) || (!quote && *he != '>' && *he != ' '))) he++;
+        while (*he && ((q && *he != q) || (!q && *he != '>' && *he != ' '))) he++;
         size_t hlen = (size_t)(he - href);
-
         const char *close_a = ci_strstr(gt + 1, "</a>");
         if (!close_a) break;
 
-        if (hlen > 5 && hlen < sizeof(best_href) &&
-            strncmp(href, "http", 4) != 0 && href[0] != '#' && href[0] != '.' &&
-            strchr(href, '/') != NULL &&
-            (ci_strstr(href, ".htm") != NULL)) {
+        if (hlen > 6 && hlen < 256) {
             char hbuf[256];
             memcpy(hbuf, href, hlen);
             hbuf[hlen] = '\0';
-
-            char tbuf[256];
-            size_t tlen = 0;
-            bool in_tag = false;
-            for (const char *q = gt + 1; q < close_a && tlen + 1 < sizeof(tbuf); ++q) {
-                if (*q == '<') in_tag = true;
-                else if (*q == '>') in_tag = false;
-                else if (!in_tag && *q != '\r' && *q != '\n') tbuf[tlen++] = *q;
-            }
-            tbuf[tlen] = '\0';
-            decode_html_entities(tbuf);
-            trim_utf8_spaces(tbuf);
-
-            int score = 0;
-            /* 1. Exact or core Japanese title match */
-            if (jp_title && jp_title[0]) {
-                if (strcmp(tbuf, jp_title) == 0) score += 1000;
-                else if (strstr(tbuf, jp_title) != NULL) score += 800;
-            }
-            if (jp_core[0] && strlen(jp_core) >= 6) {
-                if (strcmp(tbuf, jp_core) == 0) score += 900;
-                else if (strstr(tbuf, jp_core) != NULL) score += 700;
-                else if (strlen(tbuf) >= 6 && strstr(jp_core, tbuf) != NULL) score += 450;
-            }
-            /* 2. Curated romaji slug alias */
-            if (alias1 && ci_strstr(hbuf, alias1)) score += 600;
-            if (alias2 && ci_strstr(hbuf, alias2)) score += 650;
-            /* 3. Keyword match on href slug & link text */
-            for (int k = 0; k < nwords; ++k) {
-                if (slug_contains_word(hbuf, words[k])) score += 180;
-                if (slug_contains_word(tbuf, words[k])) score += 120;
-            }
-            /* Prefer main base page over fan-disc / trial if tied */
-            if (score > 0) {
-                if (ci_strstr(hbuf, "fhd") || ci_strstr(hbuf, "10th")) score -= 5;
-                if (ci_strstr(hbuf, "taiken") || ci_strstr(hbuf, "trial")) score -= 200;
-            }
-
-            if (score > best_score) {
-                best_score = score;
-                copy_str(best_href, sizeof(best_href), hbuf);
+            if (strchr(hbuf, '/') && ci_strstr(hbuf, ".html") && !ci_strstr(hbuf, "kouryaku") &&
+                strncmp(hbuf, "http", 4) != 0 && hbuf[0] != '.' && hbuf[0] != '#') {
+                char tbuf[256];
+                size_t tlen = 0;
+                bool in_tag = false;
+                for (const char *c = gt + 1; c < close_a && tlen + 1 < sizeof(tbuf); ++c) {
+                    if (*c == '<') in_tag = true;
+                    else if (*c == '>') in_tag = false;
+                    else if (!in_tag && *c != '\r' && *c != '\n' && *c != '\t') tbuf[tlen++] = *c;
+                }
+                tbuf[tlen] = '\0';
+                decode_html_entities(tbuf);
+                trim_utf8_marks(tbuf);
+                if (tbuf[0]) {
+                    char full_url[384];
+                    resolve_url_https("https://seiya-saiga.com/game/kouryaku.html", hbuf, full_url, sizeof(full_url));
+                    fprintf(fp, "%s\t%s\n", tbuf, full_url);
+                    count++;
+                }
             }
         }
         p = close_a + 4;
     }
-
-    if (best_score < 180 || !best_href[0]) return 0;
-    snprintf(url_out, url_cap, "https://seiya-saiga.com/game/%s", best_href);
+    fclose(fp);
+    free(utf8);
+    if (count == 0) {
+        (void)remove(idx_path);
+        snprintf(msg_out, msg_cap, "SEIYA INDEX PARSED 0 ENTRIES");
+        return 0;
+    }
     return 1;
 }
 
-static int library_fetch_url_guide(SDL_Renderer *ren,
-                                   const char *url,
-                                   const char *cache_path,
-                                   char *url_out,
-                                   size_t url_cap,
-                                   char *msg_out,
-                                   size_t msg_cap) {
-    draw_busy_banner(ren, "DOWNLOADING WALKTHROUGH", url);
-    char *raw = NULL;
-    long code = 0;
-    if (!library_http_request(url, "GET", NULL, NULL, &raw, &code, msg_out, msg_cap)) {
-        return 0;
-    }
-    if (code < 200 || code >= 300 || !raw) {
-        free(raw);
-        snprintf(msg_out, msg_cap, "GUIDE FETCH HTTP %ld", code);
-        return 0;
-    }
+static int ensure_nook_index(SDL_Renderer *ren, char *idx_path, size_t cap, char *msg_out, size_t msg_cap) {
+    snprintf(idx_path, cap, "%s/nook_index_v2.tsv", g_lib_dir);
+    if (index_file_is_fresh(idx_path, 7 * 86400L)) return 1;
 
-    char *utf8 = decode_html_to_utf8(raw);
-    free(raw);
-    if (!utf8) {
-        snprintf(msg_out, msg_cap, "OUT OF MEMORY DECODING PAGE");
-        return 0;
-    }
+    FILE *fp = fopen(idx_path, "wb");
+    if (!fp) return 0;
+    int total = 0;
 
-    int lines = 0;
-    if (ci_strstr(url, "seiya-saiga.com") || has_japanese_utf8(utf8)) {
-        char (*jp_lines)[256] = (char (*)[256])malloc((size_t)WT_MAX_LINES * 256);
-        uint8_t *hdrs = (uint8_t *)malloc((size_t)WT_MAX_LINES);
-        if (jp_lines && hdrs) {
-            int n = seiya_extract_lines(utf8, jp_lines, hdrs, WT_MAX_LINES);
-            if (n > 0) {
-                lines = translate_and_write_guide(ren, jp_lines, hdrs, n, cache_path);
-            }
-        }
-        free(jp_lines);
-        free(hdrs);
-    } else {
-        lines = parse_guide_html_to_file(utf8, cache_path);
-    }
-    free(utf8);
+    for (int page = 1; page <= 20; ++page) {
+        char prog[96];
+        snprintf(prog, sizeof(prog), "INDEXING NOOKGAMING PAGE %d (CACHED 7 DAYS)...", page);
+        draw_busy_banner(ren, "NOOKGAMING INDEX", prog);
 
-    if (lines <= 0) {
-        snprintf(msg_out, msg_cap, "NO GUIDE TEXT FOUND ON PAGE");
-        return 0;
-    }
-    if (url_out && url_cap > 0) copy_str(url_out, url_cap, url);
-    snprintf(msg_out, msg_cap, "LOADED %d LINES!", lines);
-    return lines;
-}
-
-static int library_fetch_seiya_saiga(SDL_Renderer *ren,
-                                     LibraryEntry *entry,
-                                     const char *query_override,
-                                     const char *game_key,
-                                     const char *cache_path,
-                                     char *url_out,
-                                     size_t url_cap,
-                                     char *msg_out,
-                                     size_t msg_cap) {
-    /* 1. Ensure we have the official Japanese alttitle from VNDB for exact matching */
-    if (entry && !entry->vndb_alttitle[0]) {
-        const char *vq = entry->vndb_id[0] ? entry->vndb_id :
-                         (entry->vndb_title[0] ? entry->vndb_title :
-                         (query_override && query_override[0] ? query_override : game_key));
-        draw_busy_banner(ren, "SEIYA-SAIGA WALKTHROUGH", "LOOKING UP JAPANESE TITLE ON VNDB...");
-        LibraryVndbResult vr[2];
-        char verr[128] = "";
-        int vn = library_vndb_search(vq, vr, 2, verr, sizeof(verr));
-        if (vn > 0) {
-            if (vr[0].alttitle[0]) {
-                copy_str(entry->vndb_alttitle, sizeof(entry->vndb_alttitle), vr[0].alttitle);
-            }
-            if (entry->vndb_id[0] && strcmp(entry->vndb_id, vr[0].id) == 0 && vr[0].rating_x100 > 0) {
-                entry->vndb_rating_x100 = vr[0].rating_x100;
-            }
-        }
-    }
-
-    /* 2. Load cached UTF-8 Seiya-Saiga index or fetch kouryaku.html */
-    char idx_path[704];
-    snprintf(idx_path, sizeof(idx_path), "%s/seiya_index.html", g_lib_dir);
-    char *index_utf8 = NULL;
-    FILE *ifp = fopen(idx_path, "rb");
-    if (ifp) {
-        fseek(ifp, 0, SEEK_END);
-        long sz = ftell(ifp);
-        fseek(ifp, 0, SEEK_SET);
-        if (sz > 10000 && sz < 8 * 1024 * 1024) {
-            index_utf8 = (char *)malloc((size_t)sz + 1);
-            if (index_utf8) {
-                size_t rd = fread(index_utf8, 1, (size_t)sz, ifp);
-                index_utf8[rd] = '\0';
-            }
-        }
-        fclose(ifp);
-    }
-
-    if (!index_utf8) {
-        draw_busy_banner(ren, "SEIYA-SAIGA WALKTHROUGH", "DOWNLOADING MASTER INDEX (FIRST TIME ONLY)...");
-        char *raw_idx = NULL;
+        char api_url[256];
+        snprintf(api_url, sizeof(api_url),
+                 "https://www.nookgaming.com/wp-json/wp/v2/posts?search=walkthrough&_fields=link,title&per_page=100&page=%d",
+                 page);
+        char *json = NULL;
         long code = 0;
-        if (!library_http_request("https://seiya-saiga.com/game/kouryaku.html", "GET",
-                                  NULL, NULL, &raw_idx, &code, msg_out, msg_cap)) {
-            return 0;
+        char err[128] = "";
+        if (!library_http_request(api_url, "GET", NULL, NULL, &json, &code, err, sizeof(err)) ||
+            code == 400 || code < 200 || code >= 300 || !json || json[0] != '[') {
+            free(json);
+            if (page == 1 && total == 0) {
+                fclose(fp);
+                (void)remove(idx_path);
+                copy_str(msg_out, msg_cap, err[0] ? err : "NOOKGAMING INDEX FAILED");
+                return 0;
+            }
+            break;
         }
-        if (code < 200 || code >= 300 || !raw_idx) {
-            free(raw_idx);
-            snprintf(msg_out, msg_cap, "SEIYA-SAIGA INDEX HTTP %ld", code);
-            return 0;
-        }
-        index_utf8 = decode_html_to_utf8(raw_idx);
-        free(raw_idx);
-        if (!index_utf8) {
-            snprintf(msg_out, msg_cap, "OUT OF MEMORY DECODING INDEX");
-            return 0;
-        }
-        FILE *ofp = fopen(idx_path, "wb");
-        if (ofp) {
-            fwrite(index_utf8, 1, strlen(index_utf8), ofp);
-            fclose(ofp);
-        }
-    }
 
-    /* 3. Match game in Seiya-Saiga index */
-    char found_url[384] = "";
-    const char *jp_t = (query_override && has_japanese_utf8(query_override)) ? query_override :
-                       (entry ? entry->vndb_alttitle : "");
-    const char *en_t = (query_override && query_override[0]) ? query_override :
-                       (entry && entry->vndb_title[0] ? entry->vndb_title : game_key);
-    int matched = seiya_find_game_url(index_utf8, jp_t, en_t, game_key, found_url, sizeof(found_url));
-    free(index_utf8);
-
-    if (!matched) {
-        snprintf(msg_out, msg_cap, "NOT FOUND ON SEIYA-SAIGA - TRY CUSTOM URL");
-        return 0;
-    }
-
-    /* 4. Fetch & translate walkthrough page */
-    int n = library_fetch_url_guide(ren, found_url, cache_path, url_out, url_cap, msg_out, msg_cap);
-    if (n > 0) {
-        snprintf(msg_out, msg_cap, "TRANSLATED %d LINES FROM SEIYA-SAIGA!", n);
-    }
-    return n;
-}
-
-static int nook_title_matches_game(const char *post_title, const char *search_title) {
-    if (!post_title || !search_title) return 0;
-    if (!ci_strstr(post_title, "walkthrough") && !ci_strstr(post_title, "guide")) return 0;
-    const char *p = search_title;
-    while (*p) {
-        while (*p && !isalnum((unsigned char)*p)) p++;
-        if (!*p) break;
-        char w[32];
-        size_t wl = 0;
-        while (*p && isalnum((unsigned char)*p) && wl + 1 < sizeof(w)) {
-            w[wl++] = (char)tolower((unsigned char)*p++);
-        }
-        w[wl] = '\0';
-        if (wl >= 4 && strcmp(w, "the") != 0 && strcmp(w, "with") != 0 && strcmp(w, "from") != 0) {
-            if (ci_strstr(post_title, w)) return 1;
-        }
-    }
-    return 0;
-}
-
-static int library_fetch_nookgaming(SDL_Renderer *ren,
-                                    const char *search_title,
-                                    const char *cache_path,
-                                    char *url_out,
-                                    size_t url_cap,
-                                    char *msg_out,
-                                    size_t msg_cap) {
-    draw_busy_banner(ren, "NOOKGAMING WALKTHROUGH", "SEARCHING NOOKGAMING...");
-    char qenc[256];
-    url_encode_query(search_title, qenc, sizeof(qenc));
-
-    char api_url[512];
-    snprintf(api_url, sizeof(api_url),
-             "https://www.nookgaming.com/wp-json/wp/v2/posts?search=%s+walkthrough&per_page=5",
-             qenc);
-    char *json = NULL;
-    long code = 0;
-    if (library_http_request(api_url, "GET", NULL, NULL, &json, &code, msg_out, msg_cap) &&
-        code >= 200 && code < 300 && json && json[0] == '[') {
+        int page_posts = 0;
         const char *p = json + 1;
         while (*p) {
             const char *o1 = strchr(p, '{');
@@ -2358,38 +2816,502 @@ static int library_fetch_nookgaming(SDL_Renderer *ren,
                 o2++;
             }
             if (depth != 0) break;
+            page_posts++;
 
-            char ptitle[256] = "";
+            char link[384] = "", raw_title[256] = "";
+            (void)json_extract_str(o1, o2, "link", link, sizeof(link));
             const char *tp = strstr(o1, "\"title\"");
-            if (tp && tp < o2) {
-                (void)json_extract_str(tp, o2, "rendered", ptitle, sizeof(ptitle));
-            }
-            if (nook_title_matches_game(ptitle, search_title)) {
-                const char *cp = strstr(o1, "\"content\"");
-                if (cp && cp < o2) cp = strstr(cp, "\"rendered\"");
-                if (cp && cp < o2) cp = strchr(cp + 10, '"');
-                if (cp && cp < o2) {
-                    char *article_html = json_dup_unescaped_str(cp + 1);
-                    if (article_html) {
-                        int lines = parse_guide_html_to_file(article_html, cache_path);
-                        free(article_html);
-                        if (lines > 0) {
-                            char plink[384] = "";
-                            (void)json_extract_str(o1, o2, "link", plink, sizeof(plink));
-                            if (url_out && url_cap > 0) copy_str(url_out, url_cap, plink[0] ? plink : api_url);
-                            free(json);
-                            snprintf(msg_out, msg_cap, "FETCHED %d LINES FROM NOOKGAMING!", lines);
-                            return lines;
+            if (tp && tp < o2) (void)json_extract_str(tp, o2, "rendered", raw_title, sizeof(raw_title));
+
+            if (link[0] && raw_title[0] && ci_strstr(link, "walkthrough")) {
+                decode_html_entities(raw_title);
+                const char *wt = ci_strstr(raw_title, "walkthrough");
+                char t1[256];
+                if (wt) {
+                    size_t n1 = (size_t)(wt - raw_title);
+                    if (n1 >= sizeof(t1)) n1 = sizeof(t1) - 1;
+                    memcpy(t1, raw_title, n1);
+                    t1[n1] = '\0';
+                } else {
+                    copy_str(t1, sizeof(t1), raw_title);
+                }
+                size_t l1 = strlen(t1);
+                while (l1 > 0 && (t1[l1 - 1] == ' ' || t1[l1 - 1] == '-' || t1[l1 - 1] == '|' || t1[l1 - 1] == ':')) {
+                    t1[--l1] = '\0';
+                }
+                normalize_utf8_ascii(t1);
+                trim_utf8_marks(t1);
+                if (t1[0]) {
+                    fprintf(fp, "%s\t%s\n", t1, link);
+                    total++;
+                }
+                if (wt) {
+                    const char *bar = strchr(wt, '|');
+                    if (bar) {
+                        char t2[256];
+                        copy_str(t2, sizeof(t2), bar + 1);
+                        normalize_utf8_ascii(t2);
+                        trim_utf8_marks(t2);
+                        if (t2[0]) {
+                            fprintf(fp, "%s\t%s\n", t2, link);
+                            total++;
                         }
                     }
                 }
             }
             p = o2 + 1;
         }
+        free(json);
+        if (page_posts < 100) break;
+    }
+
+    fclose(fp);
+    if (total == 0) {
+        (void)remove(idx_path);
+        return 0;
+    }
+    return 1;
+}
+
+static int find_best_in_index(const char *idx_path,
+                              const char *const *names,
+                              int name_count,
+                              char *url_out,
+                              size_t url_cap) {
+    FILE *fp = fopen(idx_path, "rb");
+    if (!fp) return 0;
+    int best_score = 0;
+    size_t best_tlen = 9999;
+    char best_url[384] = "";
+
+    char line[768];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        char *tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = '\0';
+        const char *title = line;
+        const char *url = tab + 1;
+        if (!title[0] || !url[0]) continue;
+
+        int sc = 0;
+        for (int i = 0; i < name_count; ++i) {
+            int s = shiori_score(names[i], title);
+            if (s > sc) sc = s;
+        }
+        if (sc >= 60) {
+            size_t tl = strlen(title);
+            if (sc > best_score || (sc == best_score && tl < best_tlen)) {
+                best_score = sc;
+                best_tlen = tl;
+                copy_str(best_url, sizeof(best_url), url);
+            }
+        }
+    }
+    fclose(fp);
+    if (!best_url[0]) return 0;
+    copy_str(url_out, url_cap, best_url);
+    return 1;
+}
+
+static int search_indexes_for_picker(SDL_Renderer *ren,
+                                     const char *query,
+                                     WtPickItem *out,
+                                     int max_out,
+                                     char *msg_out,
+                                     size_t msg_cap) {
+    char qf[256];
+    shiori_fold(query, qf, sizeof(qf));
+    if (!qf[0]) {
+        snprintf(msg_out, msg_cap, "EMPTY SEARCH QUERY");
+        return 0;
+    }
+
+    char nook_idx[704], seiya_idx[704];
+    int has_nook = ensure_nook_index(ren, nook_idx, sizeof(nook_idx), msg_out, msg_cap);
+    int has_seiya = ensure_seiya_index(ren, seiya_idx, sizeof(seiya_idx), msg_out, msg_cap);
+
+    int count = 0;
+    const char *paths[2] = { has_nook ? nook_idx : NULL, has_seiya ? seiya_idx : NULL };
+    for (int s = 0; s < 2 && count < max_out; ++s) {
+        if (!paths[s]) continue;
+        FILE *fp = fopen(paths[s], "rb");
+        if (!fp) continue;
+        char line[768];
+        while (fgets(line, sizeof(line), fp) != NULL && count < max_out) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+            char *tab = strchr(line, '\t');
+            if (!tab) continue;
+            *tab = '\0';
+            const char *title = line;
+            const char *url = tab + 1;
+            char tf[256];
+            shiori_fold(title, tf, sizeof(tf));
+            if (tf[0] && strstr(tf, qf) != NULL) {
+                int dup = 0;
+                for (int k = 0; k < count; ++k) {
+                    if (strcmp(out[k].url, url) == 0) { dup = 1; break; }
+                }
+                if (!dup) {
+                    copy_str(out[count].title, sizeof(out[count].title), title);
+                    copy_str(out[count].url, sizeof(out[count].url), url);
+                    out[count].is_nook = (s == 0) ? 1 : 0;
+                    count++;
+                }
+            }
+        }
+        fclose(fp);
+    }
+    if (count == 0) {
+        snprintf(msg_out, msg_cap, "NO MATCHES FOR '%s'", query);
+    }
+    return count;
+}
+
+/* --- Fetchers for Community, NookGaming, Seiya-Saiga, and Direct URL --- */
+
+static int library_fetch_nook_url(SDL_Renderer *ren,
+                                  const char *url,
+                                  const char *cache_path,
+                                  char *url_out,
+                                  size_t url_cap,
+                                  char *msg_out,
+                                  size_t msg_cap) {
+    char slug[256] = "";
+    const char *end = url + strlen(url);
+    while (end > url && (end[-1] == '/' || end[-1] == ' ')) end--;
+    const char *sl = end;
+    while (sl > url && sl[-1] != '/') sl--;
+    size_t slen = (size_t)(end - sl);
+    if (slen > 0 && slen < sizeof(slug)) {
+        memcpy(slug, sl, slen);
+        slug[slen] = '\0';
+    }
+
+    draw_busy_banner(ren, "NOOKGAMING WALKTHROUGH", slug[0] ? slug : url);
+    char api_url[512];
+    snprintf(api_url, sizeof(api_url),
+             "https://www.nookgaming.com/wp-json/wp/v2/posts?slug=%s&_fields=content", slug);
+
+    char *json = NULL;
+    long code = 0;
+    if (!library_http_request(api_url, "GET", NULL, NULL, &json, &code, msg_out, msg_cap) ||
+        code < 200 || code >= 300 || !json) {
+        free(json);
+        snprintf(msg_out, msg_cap, "NOOKGAMING FETCH HTTP %ld", code);
+        return 0;
+    }
+
+    const char *cp = strstr(json, "\"content\"");
+    if (cp) cp = strstr(cp, "\"rendered\"");
+    if (cp) cp = strchr(cp + 10, '"');
+    int lines = 0;
+    if (cp) {
+        char *article_html = json_dup_unescaped_str(cp + 1);
+        if (article_html) {
+            WtRawStep *steps = (WtRawStep *)malloc((size_t)WT_MAX_LINES * sizeof(WtRawStep));
+            if (steps) {
+                int sc = parse_nook_shiori(article_html, steps, WT_MAX_LINES);
+                if (sc > 0) lines = write_steps_to_cache(steps, sc, cache_path);
+                free(steps);
+            }
+            free(article_html);
+        }
     }
     free(json);
+    if (lines <= 0) {
+        snprintf(msg_out, msg_cap, "NO CHOICES FOUND IN NOOKGAMING POST");
+        return 0;
+    }
+    if (url_out && url_cap > 0) copy_str(url_out, url_cap, url);
+    snprintf(msg_out, msg_cap, "LOADED %d LINES FROM NOOKGAMING!", lines);
+    return lines;
+}
 
-    snprintf(msg_out, msg_cap, "NOT ON NOOKGAMING - TRY SRC: SEIYA (EN)");
+static int library_fetch_seiya_url(SDL_Renderer *ren,
+                                   const char *url,
+                                   const char *cache_path,
+                                   char *url_out,
+                                   size_t url_cap,
+                                   char *msg_out,
+                                   size_t msg_cap) {
+    draw_busy_banner(ren, "SEIYA-SAIGA WALKTHROUGH", url);
+    char *raw = NULL;
+    long code = 0;
+    char final_url[512] = "";
+    if (!library_http_fetch_follow_meta(url, &raw, &code, final_url, sizeof(final_url), msg_out, msg_cap)) {
+        return 0;
+    }
+    if (code < 200 || code >= 300 || !raw) {
+        free(raw);
+        snprintf(msg_out, msg_cap, "SEIYA FETCH HTTP %ld", code);
+        return 0;
+    }
+    char *utf8 = decode_html_to_utf8(raw);
+    free(raw);
+    if (!utf8) {
+        snprintf(msg_out, msg_cap, "OUT OF MEMORY DECODING PAGE");
+        return 0;
+    }
+
+    int lines = 0;
+    WtRawStep *steps = (WtRawStep *)malloc((size_t)WT_MAX_LINES * sizeof(WtRawStep));
+    if (steps) {
+        int sc = parse_seiya_shiori(utf8, steps, WT_MAX_LINES);
+        if (sc > 0) {
+            translate_steps_ja_to_en(ren, steps, sc);
+            lines = write_steps_to_cache(steps, sc, cache_path);
+        }
+        free(steps);
+    }
+    free(utf8);
+
+    if (lines <= 0) {
+        snprintf(msg_out, msg_cap, "NO WALKTHROUGH STEPS FOUND ON SEIYA PAGE");
+        return 0;
+    }
+    if (url_out && url_cap > 0) copy_str(url_out, url_cap, final_url[0] ? final_url : url);
+    snprintf(msg_out, msg_cap, "TRANSLATED %d LINES FROM SEIYA-SAIGA!", lines);
+    return lines;
+}
+
+static int library_fetch_community(SDL_Renderer *ren,
+                                   const char *vndb_id,
+                                   const char *cache_path,
+                                   char *url_out,
+                                   size_t url_cap,
+                                   char *msg_out,
+                                   size_t msg_cap) {
+    if (!vndb_id || vndb_id[0] != 'v' || !isdigit((unsigned char)vndb_id[1])) return 0;
+    draw_busy_banner(ren, "COMMUNITY WALKTHROUGH", vndb_id);
+    char api_url[256];
+    snprintf(api_url, sizeof(api_url), "https://shiori.maia.moe/api/walkthroughs/%s", vndb_id);
+    char *json = NULL;
+    long code = 0;
+    char err[128] = "";
+    if (!library_http_request(api_url, "GET", NULL, NULL, &json, &code, err, sizeof(err)) ||
+        code < 200 || code >= 300 || !json) {
+        free(json);
+        return 0;
+    }
+
+    int lines = 0;
+    const char *gp = strstr(json, "\"guides\"");
+    if (gp) gp = strstr(gp, "\"routes\"");
+    if (gp) gp = strchr(gp, '[');
+    if (gp) {
+        WtRawStep *steps = (WtRawStep *)malloc((size_t)WT_MAX_LINES * sizeof(WtRawStep));
+        if (steps) {
+            int sc = 0;
+            int has_choice = 0;
+            const char *p = gp + 1;
+            while (*p && *p != ']' && sc < WT_MAX_LINES) {
+                const char *r1 = strchr(p, '{');
+                if (!r1) break;
+                int depth = 0;
+                const char *r2 = r1;
+                bool in_str = false;
+                while (*r2) {
+                    if (*r2 == '"' && (r2 == r1 || r2[-1] != '\\')) in_str = !in_str;
+                    if (!in_str) {
+                        if (*r2 == '{') depth++;
+                        else if (*r2 == '}') { depth--; if (depth == 0) break; }
+                    }
+                    r2++;
+                }
+                if (depth != 0) break;
+
+                char rname[160] = "Route";
+                (void)json_extract_str(r1, r2, "name", rname, sizeof(rname));
+                const char *sp = strstr(r1, "\"steps\"");
+                if (sp && sp < r2) sp = strchr(sp, '[');
+                if (sp && sp < r2) {
+                    wt_add_step(steps, &sc, WT_MAX_LINES, WT_STEP_ROUTE, rname);
+                    const char *q = sp + 1;
+                    while (q < r2 && *q && *q != ']' && sc < WT_MAX_LINES) {
+                        const char *s1 = strchr(q, '{');
+                        if (!s1 || s1 >= r2) break;
+                        const char *s2 = strchr(s1, '}');
+                        if (!s2 || s2 >= r2) break;
+                        char kind[24] = "note", txt[220] = "", hint[96] = "";
+                        (void)json_extract_str(s1, s2, "kind", kind, sizeof(kind));
+                        (void)json_extract_str(s1, s2, "text", txt, sizeof(txt));
+                        (void)json_extract_str(s1, s2, "hint", hint, sizeof(hint));
+                        if (txt[0]) {
+                            if (hint[0] && strlen(txt) + strlen(hint) + 4 < sizeof(txt)) {
+                                size_t tl = strlen(txt);
+                                snprintf(txt + tl, sizeof(txt) - tl, " (%s)", hint);
+                            }
+                            uint8_t k = WT_STEP_NOTE;
+                            if (strcmp(kind, "choice") == 0) { k = WT_STEP_CHOICE; has_choice = 1; }
+                            else if (strcmp(kind, "save") == 0) k = WT_STEP_SAVE;
+                            else if (strcmp(kind, "ending") == 0) k = WT_STEP_ENDING;
+                            else if (strcmp(kind, "heading") == 0) k = WT_STEP_HEADING;
+                            wt_add_step(steps, &sc, WT_MAX_LINES, k, txt);
+                        }
+                        q = s2 + 1;
+                    }
+                }
+                p = r2 + 1;
+                while (*p == ' ' || *p == ',' || *p == '\r' || *p == '\n') p++;
+            }
+            if (has_choice && sc > 0) {
+                lines = write_steps_to_cache(steps, sc, cache_path);
+            }
+            free(steps);
+        }
+    }
+    free(json);
+    if (lines > 0) {
+        if (url_out && url_cap > 0) copy_str(url_out, url_cap, api_url);
+        snprintf(msg_out, msg_cap, "LOADED %d LINES FROM COMMUNITY!", lines);
+    }
+    return lines;
+}
+
+static int library_fetch_url_guide(SDL_Renderer *ren,
+                                   const char *url,
+                                   const char *cache_path,
+                                   char *url_out,
+                                   size_t url_cap,
+                                   char *msg_out,
+                                   size_t msg_cap) {
+    if (ci_strstr(url, "nookgaming.com")) {
+        return library_fetch_nook_url(ren, url, cache_path, url_out, url_cap, msg_out, msg_cap);
+    }
+    if (ci_strstr(url, "seiya-saiga.com")) {
+        return library_fetch_seiya_url(ren, url, cache_path, url_out, url_cap, msg_out, msg_cap);
+    }
+    draw_busy_banner(ren, "DOWNLOADING WALKTHROUGH", url);
+    char *raw = NULL;
+    long code = 0;
+    char final_url[512] = "";
+    if (!library_http_fetch_follow_meta(url, &raw, &code, final_url, sizeof(final_url), msg_out, msg_cap)) {
+        return 0;
+    }
+    if (code < 200 || code >= 300 || !raw) {
+        free(raw);
+        snprintf(msg_out, msg_cap, "GUIDE FETCH HTTP %ld", code);
+        return 0;
+    }
+    char *utf8 = decode_html_to_utf8(raw);
+    free(raw);
+    if (!utf8) return 0;
+    int lines = parse_guide_html_to_file(utf8, cache_path);
+    free(utf8);
+    if (lines <= 0) {
+        snprintf(msg_out, msg_cap, "NO GUIDE TEXT FOUND ON PAGE");
+        return 0;
+    }
+    if (url_out && url_cap > 0) copy_str(url_out, url_cap, final_url[0] ? final_url : url);
+    snprintf(msg_out, msg_cap, "LOADED %d LINES!", lines);
+    return lines;
+}
+
+static void ensure_vndb_titles(SDL_Renderer *ren, LibraryEntry *entry, const char *game_key) {
+    if (!entry || (entry->vndb_title[0] && entry->vndb_alttitle[0])) return;
+    const char *vq = entry->vndb_id[0] ? entry->vndb_id :
+                     (entry->vndb_title[0] ? entry->vndb_title : game_key);
+    draw_busy_banner(ren, "WALKTHROUGH LOOKUP", "CHECKING VNDB TITLES...");
+    LibraryVndbResult vr[2];
+    char verr[128] = "";
+    int vn = library_vndb_search(vq, vr, 2, verr, sizeof(verr));
+    if (vn > 0) {
+        if (!entry->vndb_id[0]) copy_str(entry->vndb_id, sizeof(entry->vndb_id), vr[0].id);
+        if (!entry->vndb_title[0]) copy_str(entry->vndb_title, sizeof(entry->vndb_title), vr[0].title);
+        if (!entry->vndb_alttitle[0] && vr[0].alttitle[0]) {
+            copy_str(entry->vndb_alttitle, sizeof(entry->vndb_alttitle), vr[0].alttitle);
+        }
+        if (vr[0].rating_x100 > 0 && strcmp(entry->vndb_id, vr[0].id) == 0) {
+            entry->vndb_rating_x100 = vr[0].rating_x100;
+        }
+        if (entry->vndb_length_min == 0 && vr[0].length_min > 0) {
+            entry->vndb_length_min = vr[0].length_min;
+        }
+    }
+}
+
+static int collect_candidate_names(const LibraryEntry *entry, const char *game_key, const char *out[4]) {
+    int n = 0;
+    if (entry && entry->vndb_alttitle[0]) out[n++] = entry->vndb_alttitle;
+    if (entry && entry->vndb_title[0]) out[n++] = entry->vndb_title;
+    if (game_key && game_key[0]) out[n++] = game_key;
+    return n;
+}
+
+static int library_fetch_nookgaming(SDL_Renderer *ren,
+                                    LibraryEntry *entry,
+                                    const char *game_key,
+                                    const char *cache_path,
+                                    char *url_out,
+                                    size_t url_cap,
+                                    char *msg_out,
+                                    size_t msg_cap) {
+    ensure_vndb_titles(ren, entry, game_key);
+    char idx_path[704];
+    if (!ensure_nook_index(ren, idx_path, sizeof(idx_path), msg_out, msg_cap)) return 0;
+    const char *names[4];
+    int nc = collect_candidate_names(entry, game_key, names);
+    char found_url[384] = "";
+    if (!find_best_in_index(idx_path, names, nc, found_url, sizeof(found_url))) {
+        snprintf(msg_out, msg_cap, "NOT ON NOOKGAMING - TRY SEIYA OR FIND/URL");
+        return 0;
+    }
+    return library_fetch_nook_url(ren, found_url, cache_path, url_out, url_cap, msg_out, msg_cap);
+}
+
+static int library_fetch_seiya_saiga(SDL_Renderer *ren,
+                                     LibraryEntry *entry,
+                                     const char *game_key,
+                                     const char *cache_path,
+                                     char *url_out,
+                                     size_t url_cap,
+                                     char *msg_out,
+                                     size_t msg_cap) {
+    ensure_vndb_titles(ren, entry, game_key);
+    char idx_path[704];
+    if (!ensure_seiya_index(ren, idx_path, sizeof(idx_path), msg_out, msg_cap)) return 0;
+    const char *names[4];
+    int nc = collect_candidate_names(entry, game_key, names);
+    char found_url[384] = "";
+    if (!find_best_in_index(idx_path, names, nc, found_url, sizeof(found_url))) {
+        snprintf(msg_out, msg_cap, "NOT FOUND ON SEIYA - TRY SRC: FIND / URL");
+        return 0;
+    }
+    return library_fetch_seiya_url(ren, found_url, cache_path, url_out, url_cap, msg_out, msg_cap);
+}
+
+static int library_fetch_shiori_auto(SDL_Renderer *ren,
+                                     LibraryEntry *entry,
+                                     const char *game_key,
+                                     const char *cache_path,
+                                     char *url_out,
+                                     size_t url_cap,
+                                     char *src_label_out,
+                                     size_t src_label_cap,
+                                     char *msg_out,
+                                     size_t msg_cap) {
+    ensure_vndb_titles(ren, entry, game_key);
+    if (entry && entry->vndb_id[0]) {
+        int n = library_fetch_community(ren, entry->vndb_id, cache_path, url_out, url_cap, msg_out, msg_cap);
+        if (n > 0) {
+            copy_str(src_label_out, src_label_cap, "COMMUNITY");
+            return n;
+        }
+    }
+    int n = library_fetch_nookgaming(ren, entry, game_key, cache_path, url_out, url_cap, msg_out, msg_cap);
+    if (n > 0) {
+        copy_str(src_label_out, src_label_cap, "NOOKGAMING");
+        return n;
+    }
+    n = library_fetch_seiya_saiga(ren, entry, game_key, cache_path, url_out, url_cap, msg_out, msg_cap);
+    if (n > 0) {
+        copy_str(src_label_out, src_label_cap, "SEIYA (EN)");
+        return n;
+    }
+    snprintf(msg_out, msg_cap, "NO AUTO MATCH - USE SRC: FIND / URL TO PICK");
     return 0;
 }
 #endif /* HAVE_LIBCURL */
@@ -2442,7 +3364,10 @@ void host_library_run_overlay(SDL_Renderer *ren,
     int wt_sel = 0;
     int wt_scroll = 0;
     int show_spoilers = 0;
-    WtSource wt_src = WT_SRC_SEIYA;
+    WtSource wt_src = WT_SRC_AUTO;
+    WtPickItem wt_picks[WT_PICK_MAX];
+    int wt_pick_count = 0;
+    int wt_pick_sel = 0;
     char wt_source[64] = "NONE";
 
     char user_txt[768], cache_txt[768], chk_path[768];
@@ -2615,7 +3540,26 @@ void host_library_run_overlay(SDL_Renderer *ren,
                         tab = (tab + 1) % 3;
                     }
                 } else if (tab == 0) {
-                    if (b == SDL_CONTROLLER_BUTTON_DPAD_UP && wt_count > 0) {
+                    if (wt_pick_count > 0 && b == SDL_CONTROLLER_BUTTON_DPAD_UP) {
+                        if (wt_pick_sel > 0) wt_pick_sel--;
+                    } else if (wt_pick_count > 0 && b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
+                        if (wt_pick_sel + 1 < wt_pick_count) wt_pick_sel++;
+                    } else if (wt_pick_count > 0 && b == SDL_CONTROLLER_BUTTON_B) {
+#ifdef HAVE_LIBCURL
+                        const WtPickItem *pk = &wt_picks[wt_pick_sel];
+                        int n = library_fetch_url_guide(ren, pk->url, cache_txt,
+                                                        entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                        status_msg, sizeof(status_msg));
+                        if (n > 0 && wt) {
+                            wt_count = wt_load_file(cache_txt, wt, WT_MAX_LINES);
+                            wt_load_checks(chk_path, wt, wt_count);
+                            wt_sel = 0; wt_scroll = 0;
+                            copy_str(wt_source, sizeof(wt_source), pk->is_nook ? "NOOKGAMING" : "SEIYA (EN)");
+                            library_save_db();
+                            wt_pick_count = 0;
+                        }
+#endif
+                    } else if (b == SDL_CONTROLLER_BUTTON_DPAD_UP && wt_count > 0) {
                         if (wt_sel > 0) wt_sel--;
                         if (wt_sel < wt_scroll) wt_scroll = wt_sel;
                     } else if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN && wt_count > 0) {
@@ -2649,27 +3593,38 @@ void host_library_run_overlay(SDL_Renderer *ren,
                         } else {
 #ifdef HAVE_LIBCURL
                             const char *q = entry->vndb_title[0] ? entry->vndb_title : game_key;
+                            char auto_lbl[48] = "";
                             int n = 0;
-                            if (wt_src == WT_SRC_SEIYA) {
-                                n = library_fetch_seiya_saiga(ren, entry, NULL, game_key, cache_txt,
+                            wt_pick_count = 0;
+                            if (wt_src == WT_SRC_AUTO) {
+                                n = library_fetch_shiori_auto(ren, entry, game_key, cache_txt,
                                                               entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                              auto_lbl, sizeof(auto_lbl),
                                                               status_msg, sizeof(status_msg));
                             } else if (wt_src == WT_SRC_NOOKGAMING) {
-                                n = library_fetch_nookgaming(ren, q, cache_txt,
+                                n = library_fetch_nookgaming(ren, entry, game_key, cache_txt,
                                                              entry->walkthrough_url, sizeof(entry->walkthrough_url),
                                                              status_msg, sizeof(status_msg));
-                            } else if (wt_src == WT_SRC_CUSTOM) {
+                            } else if (wt_src == WT_SRC_SEIYA) {
+                                n = library_fetch_seiya_saiga(ren, entry, game_key, cache_txt,
+                                                              entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                              status_msg, sizeof(status_msg));
+                            } else if (wt_src == WT_SRC_SEARCH) {
                                 char qbuf[256] = "";
-                                const char *init_q = entry->walkthrough_url[0] ? entry->walkthrough_url : q;
-                                if (library_swkbd_prompt("Enter Seiya/guide URL or title", init_q, qbuf, sizeof(qbuf))) {
+                                const char *init_q = entry->vndb_alttitle[0] ? entry->vndb_alttitle : q;
+                                if (library_swkbd_prompt("Search guide title or paste URL", init_q, qbuf, sizeof(qbuf))) {
                                     if (strncmp(qbuf, "http://", 7) == 0 || strncmp(qbuf, "https://", 8) == 0) {
                                         n = library_fetch_url_guide(ren, qbuf, cache_txt,
                                                                     entry->walkthrough_url, sizeof(entry->walkthrough_url),
                                                                     status_msg, sizeof(status_msg));
                                     } else {
-                                        n = library_fetch_seiya_saiga(ren, entry, qbuf, game_key, cache_txt,
-                                                                      entry->walkthrough_url, sizeof(entry->walkthrough_url),
-                                                                      status_msg, sizeof(status_msg));
+                                        wt_pick_count = search_indexes_for_picker(ren, qbuf, wt_picks, WT_PICK_MAX,
+                                                                                  status_msg, sizeof(status_msg));
+                                        wt_pick_sel = 0;
+                                        if (wt_pick_count > 0) {
+                                            snprintf(status_msg, sizeof(status_msg),
+                                                     "FOUND %d GUIDE(S) - PRESS A OR TAP TO IMPORT", wt_pick_count);
+                                        }
                                     }
                                 }
                             }
@@ -2678,7 +3633,8 @@ void host_library_run_overlay(SDL_Renderer *ren,
                                 wt_load_checks(chk_path, wt, wt_count);
                                 wt_sel = 0;
                                 wt_scroll = 0;
-                                copy_str(wt_source, sizeof(wt_source), wt_source_btn_label(wt_src) + 5);
+                                copy_str(wt_source, sizeof(wt_source),
+                                         auto_lbl[0] ? auto_lbl : (wt_source_btn_label(wt_src) + 5));
                                 library_save_db();
                             }
 #else
@@ -2786,7 +3742,7 @@ void host_library_run_overlay(SDL_Renderer *ren,
                         wt[wt_sel].checked = !wt[wt_sel].checked;
                         wt_save_checks(chk_path, wt, wt_count);
                     } else if (host_ui_point_in_rect(tx, ty, btn_wt_src)) {
-                        wt_src = (WtSource)((wt_src + 1) % 4);
+                        wt_src = (WtSource)((wt_src + 1) % 5);
                         snprintf(status_msg, sizeof(status_msg), "WALKTHROUGH %s (PRESS X TO FETCH)", wt_source_btn_label(wt_src));
                     } else if (host_ui_point_in_rect(tx, ty, btn_wt_spoil)) {
                         show_spoilers = !show_spoilers;
@@ -2814,27 +3770,38 @@ void host_library_run_overlay(SDL_Renderer *ren,
                         } else {
 #ifdef HAVE_LIBCURL
                             const char *q = entry->vndb_title[0] ? entry->vndb_title : game_key;
+                            char auto_lbl[48] = "";
                             int n = 0;
-                            if (wt_src == WT_SRC_SEIYA) {
-                                n = library_fetch_seiya_saiga(ren, entry, NULL, game_key, cache_txt,
+                            wt_pick_count = 0;
+                            if (wt_src == WT_SRC_AUTO) {
+                                n = library_fetch_shiori_auto(ren, entry, game_key, cache_txt,
                                                               entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                              auto_lbl, sizeof(auto_lbl),
                                                               status_msg, sizeof(status_msg));
                             } else if (wt_src == WT_SRC_NOOKGAMING) {
-                                n = library_fetch_nookgaming(ren, q, cache_txt,
+                                n = library_fetch_nookgaming(ren, entry, game_key, cache_txt,
                                                              entry->walkthrough_url, sizeof(entry->walkthrough_url),
                                                              status_msg, sizeof(status_msg));
-                            } else if (wt_src == WT_SRC_CUSTOM) {
+                            } else if (wt_src == WT_SRC_SEIYA) {
+                                n = library_fetch_seiya_saiga(ren, entry, game_key, cache_txt,
+                                                              entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                              status_msg, sizeof(status_msg));
+                            } else if (wt_src == WT_SRC_SEARCH) {
                                 char qbuf[256] = "";
-                                const char *init_q = entry->walkthrough_url[0] ? entry->walkthrough_url : q;
-                                if (library_swkbd_prompt("Enter Seiya/guide URL or title", init_q, qbuf, sizeof(qbuf))) {
+                                const char *init_q = entry->vndb_alttitle[0] ? entry->vndb_alttitle : q;
+                                if (library_swkbd_prompt("Search guide title or paste URL", init_q, qbuf, sizeof(qbuf))) {
                                     if (strncmp(qbuf, "http://", 7) == 0 || strncmp(qbuf, "https://", 8) == 0) {
                                         n = library_fetch_url_guide(ren, qbuf, cache_txt,
                                                                     entry->walkthrough_url, sizeof(entry->walkthrough_url),
                                                                     status_msg, sizeof(status_msg));
                                     } else {
-                                        n = library_fetch_seiya_saiga(ren, entry, qbuf, game_key, cache_txt,
-                                                                      entry->walkthrough_url, sizeof(entry->walkthrough_url),
-                                                                      status_msg, sizeof(status_msg));
+                                        wt_pick_count = search_indexes_for_picker(ren, qbuf, wt_picks, WT_PICK_MAX,
+                                                                                  status_msg, sizeof(status_msg));
+                                        wt_pick_sel = 0;
+                                        if (wt_pick_count > 0) {
+                                            snprintf(status_msg, sizeof(status_msg),
+                                                     "FOUND %d GUIDE(S) - PRESS A OR TAP TO IMPORT", wt_pick_count);
+                                        }
                                     }
                                 }
                             }
@@ -2843,11 +3810,31 @@ void host_library_run_overlay(SDL_Renderer *ren,
                                 wt_load_checks(chk_path, wt, wt_count);
                                 wt_sel = 0;
                                 wt_scroll = 0;
-                                copy_str(wt_source, sizeof(wt_source), wt_source_btn_label(wt_src) + 5);
+                                copy_str(wt_source, sizeof(wt_source),
+                                         auto_lbl[0] ? auto_lbl : (wt_source_btn_label(wt_src) + 5));
                                 library_save_db();
                             }
 #else
                             snprintf(status_msg, sizeof(status_msg), "BUILT WITHOUT LIBCURL");
+#endif
+                        }
+                    } else if (wt_pick_count > 0 && ty >= 124 && ty < 124 + wt_pick_count * 40) {
+                        int idx = (ty - 124) / 40;
+                        if (idx >= 0 && idx < wt_pick_count) {
+                            wt_pick_sel = idx;
+#ifdef HAVE_LIBCURL
+                            const WtPickItem *pk = &wt_picks[idx];
+                            int n = library_fetch_url_guide(ren, pk->url, cache_txt,
+                                                            entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                            status_msg, sizeof(status_msg));
+                            if (n > 0 && wt) {
+                                wt_count = wt_load_file(cache_txt, wt, WT_MAX_LINES);
+                                wt_load_checks(chk_path, wt, wt_count);
+                                wt_sel = 0; wt_scroll = 0;
+                                copy_str(wt_source, sizeof(wt_source), pk->is_nook ? "NOOKGAMING" : "SEIYA (EN)");
+                                library_save_db();
+                                wt_pick_count = 0;
+                            }
 #endif
                         }
                     } else if (wt && wt_count > 0 && ty >= 124 && ty < 124 + wt_visible * 40) {
@@ -2957,7 +3944,7 @@ void host_library_run_overlay(SDL_Renderer *ren,
         if (pad_io && *pad_io && !album_viewer) {
             bool zr_now = SDL_GameControllerGetAxis(*pad_io, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16384;
             if (zr_now && !zr_was_down && tab == 0) {
-                wt_src = (WtSource)((wt_src + 1) % 4);
+                wt_src = (WtSource)((wt_src + 1) % 5);
                 snprintf(status_msg, sizeof(status_msg), "WALKTHROUGH %s (PRESS X TO FETCH)", wt_source_btn_label(wt_src));
             }
             zr_was_down = zr_now;
@@ -3028,7 +4015,24 @@ void host_library_run_overlay(SDL_Renderer *ren,
                      wt_source, wt_count);
             host_ui_draw_text(ren, 48, 96, 2, 148, 163, 184, sub, 74);
 
-            if (wt_count == 0) {
+            if (wt_pick_count > 0) {
+                for (int i = 0; i < wt_pick_count && i < wt_visible; ++i) {
+                    SDL_Rect row = { 48, 124 + i * 40, LIBRARY_W - 96, 36 };
+                    bool is_sel = (i == wt_pick_sel);
+                    host_ui_fill_rect(ren, row, is_sel ? 33 : 20, is_sel ? 52 : 28, is_sel ? 88 : 44, 255);
+                    host_ui_outline_rect(ren, row, 2, is_sel ? 96 : 51, is_sel ? 165 : 65, is_sel ? 250 : 85, 255);
+                    char disp[220];
+                    char clean_t[180];
+                    copy_str(clean_t, sizeof(clean_t), wt_picks[i].title);
+#ifdef HAVE_LIBCURL
+                    normalize_utf8_ascii(clean_t);
+#endif
+                    snprintf(disp, sizeof(disp), "[%s] %s",
+                             wt_picks[i].is_nook ? "NOOK" : "SEIYA",
+                             clean_t[0] ? clean_t : wt_picks[i].url);
+                    host_ui_draw_text(ren, row.x + 14, row.y + 10, 2, 240, 246, 255, disp, 72);
+                }
+            } else if (wt_count == 0) {
                 SDL_Rect box = { 48, 132, LIBRARY_W - 96, 468 };
                 host_ui_fill_rect(ren, box, 20, 28, 44, 255);
                 host_ui_outline_rect(ren, box, 2, 59, 130, 246, 255);
