@@ -4393,6 +4393,16 @@ def generate_ffmovie_glue(root: Path) -> None:
     print(dec_body.strip())
     print("=== end OpenBGI_MovieDecoder_t ===")
 
+    frame_m = re.search(
+        r"typedef\s+struct\s+[A-Za-z0-9_]*\s*\{([^}]*)\}\s*OpenBGI_Frame_t\s*;",
+        clean_api,
+        flags=re.DOTALL,
+    )
+    if frame_m:
+        print("=== OpenBGI_Frame_t ===")
+        print(frame_m.group(1).strip())
+        print("=== end OpenBGI_Frame_t ===")
+
     # Print OPENBGI_EXPOSE_* and OPENBGI_CAP_* constants for CI visibility
     for kw in ("OPENBGI_EXPOSE_", "OPENBGI_CAP_"):
         matches = re.findall(rf"{kw}[A-Za-z0-9_]+(?:\s*=\s*[^,\n\}}]+)?", clean_api)
@@ -4452,6 +4462,8 @@ def generate_ffmovie_glue(root: Path) -> None:
 #include <string.h>
 #include "openbgi_ffmovie.h"
 
+static int s_ffmovie_take_logged = 0;
+
 static void *host_ffmovie_open(void *user, const OpenBGI_MovieFile_t *file, const char *path,
                                int w, int h, int audio, OpenBGI_MovieInfo_t *info) {{
     (void)user;
@@ -4467,8 +4479,6 @@ static int32_t host_ffmovie_frames(void *user, void *movie, int *ended) {{
     (void)user;
     return OpenBGI_FfMovieFrames(movie, ended);
 }}
-
-static int s_ffmovie_take_logged = 0;
 
 static int host_ffmovie_take(void *user, void *movie, int32_t index, uint8_t *out) {{
     (void)user;
