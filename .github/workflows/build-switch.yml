@@ -45,7 +45,7 @@ jobs:
       - name: Patch OpenBGI with 1.644 profile and Switch P0-P2 optimizations
         run: python3 scripts/patch_openbgi_1644.py external/openbgi
 
-      - name: Ensure Switch portlibs (SDL2, FreeType, libvorbis/libogg, FFmpeg, libcurl)
+      - name: Ensure Switch portlibs (SDL2, FreeType, libvorbis/libogg, FFmpeg, libcurl, libjpeg-turbo)
         run: |
           source /opt/devkitpro/switchvars.sh
           NEED_PKGS=""
@@ -58,6 +58,9 @@ jobs:
           if ! aarch64-none-elf-pkg-config --exists libcurl 2>/dev/null; then
             NEED_PKGS="${NEED_PKGS} switch-curl"
           fi
+          if ! aarch64-none-elf-pkg-config --exists libjpeg 2>/dev/null; then
+            NEED_PKGS="${NEED_PKGS} switch-libjpeg-turbo"
+          fi
           if [ -n "${NEED_PKGS}" ]; then
             (dkp-pacman -Sy --noconfirm --needed ${NEED_PKGS} || \
              pacman -Sy --noconfirm --needed ${NEED_PKGS} || true)
@@ -66,7 +69,8 @@ jobs:
           echo "FreeType:   $(aarch64-none-elf-pkg-config --modversion freetype2)"
           echo "VorbisFile: $(aarch64-none-elf-pkg-config --modversion vorbisfile 2>/dev/null || echo 'fallback to -O3 stb_vorbis')"
           echo "FFmpeg:     $(aarch64-none-elf-pkg-config --modversion libavcodec 2>/dev/null || echo 'not installed (movies disabled)')"
-          echo "libcurl:    $(aarch64-none-elf-pkg-config --modversion libcurl 2>/dev/null || echo 'not installed (Shiori online features disabled)')"
+          echo "libcurl:    $(aarch64-none-elf-pkg-config --modversion libcurl 2>/dev/null || echo 'not installed (Library online features disabled)')"
+          echo "libjpeg:    $(aarch64-none-elf-pkg-config --modversion libjpeg 2>/dev/null || echo 'not installed (Album BMP-only fallback)')"
 
       - name: Cross-compile libopenbgi-arm64.a (+ ffmovie.o)
         run: |
@@ -122,12 +126,13 @@ jobs:
           mkdir -p dist/switch/openbgi/BGI_games
           mkdir -p dist/switch/openbgi/data
           mkdir -p dist/switch/openbgi/walkthroughs
+          mkdir -p dist/switch/openbgi/screenshots
           cp *.nro dist/switch/openbgi/
 
       - name: Upload .nro artifact
         uses: actions/upload-artifact@v4
         with:
-          name: openbgi-switch-V41-nro
+          name: openbgi-switch-V43-nro
           path: dist/switch/openbgi/*.nro
           if-no-files-found: error
 
@@ -139,7 +144,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           else
             APP_VER="$(awk -F':=' '/^APP_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Makefile)"
-            APP_VER="${APP_VER:-0.41.0}"
+            APP_VER="${APP_VER:-0.43.0}"
             TAG="v${APP_VER}-run${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
