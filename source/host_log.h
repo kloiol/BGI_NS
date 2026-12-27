@@ -25,6 +25,9 @@ void host_log_init(const char *nro_dir);
 /* Writes a timestamped line and immediately flushes + fsyncs to SD card. */
 void host_log_printf(const char *fmt, ...);
 
+/* Explicitly flushes and fsyncs the log to SD card (used at startup milestones). */
+void host_log_flush(void);
+
 /* Flushes and closes the log cleanly. */
 void host_log_shutdown(const char *reason);
 

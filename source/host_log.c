@@ -45,7 +45,7 @@ static void canonicalize_sdmc_dir(const char *in, char *out, size_t out_size) {
     tmp[j] = '\0';
 
     /* Strip duplicate leading slashes after sdmc: */
-    char norm[512];
+    char norm[528];
     if (strncmp(tmp, "sdmc:", 5) == 0) {
         const char *rest = tmp + 5;
         while (*rest == '/') rest++;
@@ -131,9 +131,16 @@ static void on_crash_signal(int sig) {
 }
 
 void host_log_init(const char *nro_dir) {
+    const char *base = (nro_dir && nro_dir[0]) ? nro_dir : "sdmc:/switch/openbgi";
     char log_path[1024];
-    snprintf(log_path, sizeof(log_path), "%s/openbgi_crashlog.txt",
-             (nro_dir && nro_dir[0]) ? nro_dir : "sdmc:/switch/openbgi");
+    char prev_path[1024];
+    snprintf(log_path, sizeof(log_path), "%s/openbgi_crashlog.txt", base);
+    snprintf(prev_path, sizeof(prev_path), "%s/openbgi_crashlog_prev.txt", base);
+
+    /* Preserve the previous session log so a crash under Sphaira/DBI is not
+     * overwritten if the user later launches from hbmenu. */
+    (void)remove(prev_path);
+    (void)rename(log_path, prev_path);
 
     g_log_closed = 0;
     g_log_fp = fopen(log_path, "w");
@@ -143,13 +150,15 @@ void host_log_init(const char *nro_dir) {
     if (!g_log_fp) return;
 
     /* Buffer runtime output in RAM (16 KB) so stderr diagnostics never stall
-     * FAT32 mid-frame; fsync() is reserved for crash signals and shutdown. */
+     * FAT32 mid-frame; fsync() is called at startup milestones, crash signals, and shutdown. */
     setvbuf(g_log_fp, NULL, _IOFBF, 16384);
 
-    (void)dup2(fileno(g_log_fp), STDERR_FILENO);
-    (void)dup2(fileno(g_log_fp), STDOUT_FILENO);
-    setvbuf(stderr, NULL, _IOLBF, 4096);
-    setvbuf(stdout, NULL, _IOLBF, 4096);
+    /* Redirect stderr only (leave stdout untouched for launcher/nxlink compatibility). */
+    int log_fd = fileno(g_log_fp);
+    if (log_fd >= 0 && log_fd != STDERR_FILENO) {
+        (void)dup2(log_fd, STDERR_FILENO);
+        setvbuf(stderr, NULL, _IOLBF, 4096);
+    }
 
     atexit(on_atexit_log);
     signal(SIGABRT, on_crash_signal);
@@ -164,7 +173,7 @@ void host_log_init(const char *nro_dir) {
         strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_now);
     }
 
-    host_log_printf("=== OpenBGI Switch V29 session start (%s) ===", tbuf);
+    host_log_printf("=== OpenBGI Switch V30 session start (%s) ===", tbuf);
     host_log_printf("Log path: %s", log_path);
 }
 
@@ -182,6 +191,10 @@ void host_log_printf(const char *fmt, ...) {
     va_end(ap);
     fputc('\n', g_log_fp);
     fflush(g_log_fp);
+}
+
+void host_log_flush(void) {
+    flush_hard();
 }
 
 void host_log_shutdown(const char *reason) {
