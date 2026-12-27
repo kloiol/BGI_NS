@@ -4,7 +4,7 @@
 #include "host_files.h"
 #include "host_font.h"
 #include "host_log.h"
-#include "host_shiori.h"
+#include "host_library.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -96,7 +96,7 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
     const int row_gap = 10;
 
     const SDL_Rect btn_launch   = {   48, 636, 146, 56 };
-    const SDL_Rect btn_shiori   = {  206, 636, 168, 56 };
+    const SDL_Rect btn_library   = {  206, 636, 168, 56 };
     const SDL_Rect btn_engine   = {  386, 636, 196, 56 };
     const SDL_Rect btn_settings = {  594, 636, 178, 56 };
     const SDL_Rect btn_refresh  = {  784, 636, 152, 56 };
@@ -168,8 +168,8 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
                         break;
                     case SDL_CONTROLLER_BUTTON_BACK:
                         if (game_count > 0) {
-                            host_log_printf("Menu SHIORI opened via Minus for '%s'", games[selected].name);
-                            host_shiori_run_overlay(ren, pad_io, pad_id_io, games[selected].name, 1);
+                            host_log_printf("Menu LIBRARY opened via Minus for '%s'", games[selected].name);
+                            host_library_run_overlay(ren, pad_io, pad_id_io, games[selected].name, 1);
                             SDL_RenderSetLogicalSize(ren, MENU_W, MENU_H);
                         }
                         break;
@@ -222,9 +222,9 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
                             host_log_printf("Menu SETTINGS tapped");
                             result = HOST_MENU_SETTINGS;
                             done = true;
-                        } else if (game_count > 0 && host_ui_point_in_rect(tx, ty, btn_shiori)) {
-                            host_log_printf("Menu SHIORI tapped for '%s'", games[selected].name);
-                            host_shiori_run_overlay(ren, pad_io, pad_id_io, games[selected].name, 1);
+                        } else if (game_count > 0 && host_ui_point_in_rect(tx, ty, btn_library)) {
+                            host_log_printf("Menu LIBRARY tapped for '%s'", games[selected].name);
+                            host_library_run_overlay(ren, pad_io, pad_id_io, games[selected].name, 1);
                             SDL_RenderSetLogicalSize(ren, MENU_W, MENU_H);
                         } else if (host_ui_point_in_rect(tx, ty, btn_engine)) {
                             eng_idx = (eng_idx + 1) % ENGINE_PROFILE_COUNT;
@@ -290,8 +290,8 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
             }
             bool zl_now = SDL_GameControllerGetAxis(*pad_io, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16384;
             if (zl_now && !zl_was_down) {
-                host_log_printf("Menu SHIORI opened via ZL for '%s'", games[selected].name);
-                host_shiori_run_overlay(ren, pad_io, pad_id_io, games[selected].name, 1);
+                host_log_printf("Menu LIBRARY opened via ZL for '%s'", games[selected].name);
+                host_library_run_overlay(ren, pad_io, pad_id_io, games[selected].name, 1);
                 SDL_RenderSetLogicalSize(ren, MENU_W, MENU_H);
             }
             zl_was_down = zl_now;
@@ -360,14 +360,14 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
                 host_ui_draw_text(ren, badge.x + 14, badge.y + 8, 2, 241, 245, 249,
                                   games[idx].is_dir ? "DIR" : "ARC", 0);
 
-                char shiori_badge[128];
-                host_shiori_format_card_badge(games[idx].name, shiori_badge, sizeof(shiori_badge));
-                if (shiori_badge[0] != '\0') {
+                char library_badge[128];
+                host_library_format_card_badge(games[idx].name, library_badge, sizeof(library_badge));
+                if (library_badge[0] != '\0') {
                     host_ui_draw_text(ren, card.x + 114, card.y + 10, 3,
                                       is_sel ? 255 : 226, is_sel ? 255 : 232, is_sel ? 255 : 240,
                                       games[idx].name, 42);
                     host_ui_draw_text(ren, card.x + 114, card.y + 42, 2,
-                                      125, 211, 252, shiori_badge, 64);
+                                      125, 211, 252, library_badge, 64);
                 } else {
                     host_ui_draw_text(ren, card.x + 114, card.y + 22, 3,
                                       is_sel ? 255 : 226, is_sel ? 255 : 232, is_sel ? 255 : 240,
@@ -380,7 +380,7 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
             } else {
                 char hint[160];
                 snprintf(hint, sizeof(hint),
-                         "A=PLAY  -/ZL=SHIORI  Y=ENGINE  L/R=SET  X=REFR  B=EXIT (%d/%d)",
+                         "A=PLAY  -/ZL=LIBRARY  Y=ENGINE  L/R=SET  X=REFR  B=EXIT (%d/%d)",
                          selected + 1, game_count);
                 host_ui_draw_text(ren, 48, 608, 2, 148, 163, 184, hint, 74);
             }
@@ -389,7 +389,7 @@ HostMenuAction host_menu_run(SDL_Renderer *ren,
         char eng_label[48];
         snprintf(eng_label, sizeof(eng_label), "ENG:%s", ENGINE_PROFILES[eng_idx]);
         host_ui_draw_button(ren, btn_launch,   "PLAY",     game_count > 0, 1);
-        host_ui_draw_button(ren, btn_shiori,   "SHIORI",   game_count > 0, 0);
+        host_ui_draw_button(ren, btn_library,   "LIBRARY",   game_count > 0, 0);
         host_ui_draw_button(ren, btn_engine,   eng_label,  1, eng_idx != 0);
         host_ui_draw_button(ren, btn_settings, "SETTINGS", 1, 0);
         host_ui_draw_button(ren, btn_refresh,  "REFRESH",  1, 0);
