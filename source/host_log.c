@@ -91,9 +91,9 @@ void host_log_resolve_nro_dir(const char *argv0, const char *fallback_dir, char 
     if (candidate[0] != '\0' && strncmp(candidate, "sdmc:/", 6) == 0 && dir_exists_local(candidate)) {
         char cand_games[640];
         char fb_games[640];
-        snprintf(cand_games, sizeof(cand_games), "%s/games", candidate);
-        snprintf(fb_games, sizeof(fb_games), "%s/games", fb);
-        /* If launched from another folder (e.g., Sphaira/DBI in /switch/) while games live in sdmc:/switch/openbgi/games, use the canonical folder */
+        snprintf(cand_games, sizeof(cand_games), "%s/BGI_games", candidate);
+        snprintf(fb_games, sizeof(fb_games), "%s/BGI_games", fb);
+        /* If launched from another folder (e.g., Sphaira/DBI in /switch/) while games live in sdmc:/switch/openbgi/BGI_games, use the canonical folder */
         if (!dir_exists_local(cand_games) && dir_exists_local(fb_games)) {
             copy_str(out_dir, out_size, fb);
             return;
@@ -173,7 +173,7 @@ void host_log_init(const char *nro_dir) {
         strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_now);
     }
 
-    host_log_printf("=== OpenBGI Switch V39 session start (%s) ===", tbuf);
+    host_log_printf("=== OpenBGI Switch V41 session start (%s) ===", tbuf);
     host_log_printf("Log path: %s", log_path);
 }
 

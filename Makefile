@@ -17,7 +17,7 @@ DATA        := data
 
 APP_TITLE   := OpenBGI Switch
 APP_AUTHOR  := OpenBGI Switch Contributors
-APP_VERSION := 0.39.0
+APP_VERSION := 0.41.0
 APP_ICON    := $(TOPDIR)/icon.jpg
 
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
@@ -29,6 +29,9 @@ FT_LIBS     := $(shell $(PKG_CONFIG) --static --libs freetype2)
 VORBIS_LIBS := $(shell $(PKG_CONFIG) --exists vorbisfile 2>/dev/null && $(PKG_CONFIG) --static --libs vorbisfile)
 FFMPEG_PKGS := libavformat libavcodec libswscale libswresample libavutil
 FFMPEG_LIBS := $(shell $(PKG_CONFIG) --exists $(FFMPEG_PKGS) 2>/dev/null && $(PKG_CONFIG) --static --libs $(FFMPEG_PKGS))
+CURL_CFLAGS := $(shell $(PKG_CONFIG) --exists libcurl 2>/dev/null && $(PKG_CONFIG) --cflags libcurl)
+CURL_LIBS   := $(shell $(PKG_CONFIG) --exists libcurl 2>/dev/null && $(PKG_CONFIG) --static --libs libcurl)
+CURL_DEF    := $(shell $(PKG_CONFIG) --exists libcurl 2>/dev/null && echo -DHAVE_LIBCURL=1)
 
 OPENBGI_LIB := $(TOPDIR)/external/openbgi/bin/linux/libopenbgi-arm64.a
 
@@ -39,14 +42,14 @@ INCLUDE_DIRS := -I$(TOPDIR)/source \
 
 CFLAGS := -std=c99 -O3 -fomit-frame-pointer -ftree-vectorize \
           -Wall -Wextra -ffunction-sections -fdata-sections \
-          $(ARCH) $(DEFINES) -D__SWITCH__ -D_POSIX_C_SOURCE=200809L \
-          $(SDL2_CFLAGS) $(INCLUDE_DIRS)
+          $(ARCH) $(DEFINES) -D__SWITCH__ -D_POSIX_C_SOURCE=200809L $(CURL_DEF) \
+          $(SDL2_CFLAGS) $(CURL_CFLAGS) $(INCLUDE_DIRS)
 
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
 LDFLAGS  := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
-LIBS := $(OPENBGI_LIB) $(FFMPEG_LIBS) $(VORBIS_LIBS) $(FT_LIBS) $(SDL2_LIBS) -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm
+LIBS := $(OPENBGI_LIB) $(FFMPEG_LIBS) $(VORBIS_LIBS) $(FT_LIBS) $(SDL2_LIBS) $(CURL_LIBS) -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm
 
 LIBDIRS := $(PORTLIBS) $(LIBNX)
 
@@ -64,7 +67,7 @@ export VPATH    := $(CURDIR)/$(SOURCES)
 export DEPSDIR  := $(CURDIR)/$(BUILD)
 
 # Explicitly list active host sources so leftover files from earlier versions are ignored
-CFILES   := main.c host_files.c host_log.c host_font.c host_settings.c host_menu.c
+CFILES   := main.c host_files.c host_log.c host_font.c host_settings.c host_menu.c host_shiori.c
 
 export LD       := $(CC)
 export OFILES   := $(CFILES:.c=.o)
