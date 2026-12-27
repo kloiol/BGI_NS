@@ -1592,11 +1592,17 @@ def patch_arc_cache(root: Path) -> None:
             "}\n\n"
             "static uint32_t FileSet_ReadRange(OpenBGI_t* o, FileSet_t* s, void* dst, const char* name, uint32_t off, uint32_t size)\n"
             "{\n"
+            "\tuint64_t pos;\n"
+            "\tuint32_t got;\n"
             "\tArcEntry_t* e = FileSet_FindEntry(o, s, name);\n"
             "\tif(!e)\n"
             "\t\treturn ARC_ERR_NOT_FOUND;\n"
             "\tif(!s->dataFile.h && !File_OpenRead(o, &s->dataFile, s->name))\n"
+            "\t{\n"
+            "\t\tfprintf(stderr, \"openbgi-arc: File_OpenRead failed for '%s' (entry '%s')\\n\", s->name, name ? name : \"?\");\n"
+            "\t\tfflush(stderr);\n"
             "\t\treturn ARC_ERR_OPEN;\n"
+            "\t}\n"
             "\tArcPool_Touch(s);\n"
             "\tif(size == 0)\n"
             "\t\tsize = e->size;\n"
@@ -1606,8 +1612,28 @@ def patch_arc_cache(root: Path) -> None:
             "\t\treturn ARC_ERR_RANGE;\n"
             "\tif(!dst)\n"
             "\t\treturn size;\n"
-            "\tFile_Seek(&s->dataFile, s->dataBase + e->offset + off);\n"
-            "\treturn File_Read(&s->dataFile, dst, size);\n"
+            "\tpos = (uint64_t)s->dataBase + (uint64_t)e->offset + (uint64_t)off;\n"
+            "\tFile_Seek(&s->dataFile, pos);\n"
+            "\tgot = File_Read(&s->dataFile, dst, size);\n"
+            "\tif(got != size)\n"
+            "\t{\n"
+            "\t\tuint64_t flen = File_Length(&s->dataFile);\n"
+            "\t\tfprintf(stderr, \"openbgi-arc: cached read short (got=%u/%u, pos=%llu, flen=%llu, base=%u, eoff=%u, esz=%u) for '%s' in '%s' -> reopening\\n\", (unsigned)got, (unsigned)size, (unsigned long long)pos, (unsigned long long)flen, (unsigned)s->dataBase, (unsigned)e->offset, (unsigned)e->size, name ? name : \"?\", s->name);\n"
+            "\t\tfflush(stderr);\n"
+            "\t\tFile_Close(&s->dataFile);\n"
+            "\t\tif(File_OpenRead(o, &s->dataFile, s->name))\n"
+            "\t\t{\n"
+            "\t\t\tArcPool_Touch(s);\n"
+            "\t\t\tFile_Seek(&s->dataFile, pos);\n"
+            "\t\t\tgot = File_Read(&s->dataFile, dst, size);\n"
+            "\t\t\tif(got != size)\n"
+            "\t\t\t{\n"
+            "\t\t\t\tfprintf(stderr, \"openbgi-arc: reopen read STILL short (got=%u/%u, pos=%llu, flen=%llu) for '%s' in '%s'\\n\", (unsigned)got, (unsigned)size, (unsigned long long)pos, (unsigned long long)File_Length(&s->dataFile), name ? name : \"?\", s->name);\n"
+            "\t\t\t\tfflush(stderr);\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\treturn got;\n"
             "}\n\n"
             "static uint32_t FileSet_SizeOf(OpenBGI_t* o, FileSet_t* s, const char* name)\n"
             "{\n"
@@ -1641,6 +1667,8 @@ def patch_arc_cache(root: Path) -> None:
         if old_rst not in acs:
             raise RuntimeError("FileSet_Reset block not found in arc.c")
         acs = acs.replace(old_rst, new_rst, 1)
+        if "#include <stdio.h>" not in acs:
+            acs = "#include <stdio.h>\n" + acs
         ap.write_text(acs, encoding="utf-8")
 
 

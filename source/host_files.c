@@ -486,7 +486,18 @@ static void fs_close(void *user, void *f) {
 static uint32_t fs_read(void *user, void *f, void *buf, uint32_t n) {
     (void)user;
     if (!f || !buf || n == 0) return 0;
-    return (uint32_t)fread(buf, 1, n, (FILE *)f);
+    FILE *fp = (FILE *)f;
+    size_t got = fread(buf, 1, n, fp);
+    if (got < (size_t)n && ferror(fp)) {
+        static uint32_t g_read_err_log = 0;
+        uint32_t cnt = __atomic_add_fetch(&g_read_err_log, 1u, __ATOMIC_RELAXED);
+        if (cnt <= 32u) {
+            host_log_printf("HostFiles: fread error (got=%u/%u pos=%lld feof=%d ferror=%d errno=%d)",
+                            (unsigned)got, (unsigned)n, (long long)ftello(fp), feof(fp), ferror(fp), errno);
+        }
+        clearerr(fp);
+    }
+    return (uint32_t)got;
 }
 
 static uint32_t fs_write(void *user, void *f, const void *buf, uint32_t n) {
@@ -498,7 +509,17 @@ static uint32_t fs_write(void *user, void *f, const void *buf, uint32_t n) {
 static int fs_seek(void *user, void *f, uint64_t pos) {
     (void)user;
     if (!f) return 0;
-    return fseeko((FILE *)f, (off_t)pos, SEEK_SET) == 0 ? 1 : 0;
+    FILE *fp = (FILE *)f;
+    if (fseeko(fp, (off_t)pos, SEEK_SET) != 0) {
+        static uint32_t g_seek_err_log = 0;
+        uint32_t cnt = __atomic_add_fetch(&g_seek_err_log, 1u, __ATOMIC_RELAXED);
+        if (cnt <= 32u) {
+            host_log_printf("HostFiles: fseeko(pos=%llu) FAILED (errno=%d)",
+                            (unsigned long long)pos, errno);
+        }
+        return 0;
+    }
+    return 1;
 }
 
 static uint64_t fs_length(void *user, void *f) {
