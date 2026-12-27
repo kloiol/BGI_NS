@@ -100,6 +100,18 @@ jobs:
         run: |
           source /opt/devkitpro/switchvars.sh
           make -j"$(nproc)"
+          python3 - << 'PY'
+          import struct
+          data = open('openbgi-switch.nro', 'rb').read()
+          assert data[0x10:0x14] == b'NRO0', 'Missing NRO0 header'
+          nro_size = struct.unpack_from('<I', data, 0x18)[0]
+          aset = data[nro_size:]
+          assert aset[:4] == b'ASET', f'Missing ASET section (nro_size={nro_size}, total={len(data)})'
+          icon_off, icon_sz, nacp_off, nacp_sz = struct.unpack_from('<QQQQ', aset, 8)
+          assert icon_sz > 0 and aset[icon_off:icon_off+2] == b'\xff\xd8', f'Missing/invalid JPEG icon (sz={icon_sz})'
+          assert nacp_sz == 0x4000, f'Missing/invalid NACP (sz={nacp_sz})'
+          print(f'Verified NRO ASET: icon={icon_sz} bytes (JPEG), nacp={nacp_sz} bytes')
+          PY
 
       - name: Stage release bundle
         run: |
@@ -110,7 +122,7 @@ jobs:
       - name: Upload .nro artifact
         uses: actions/upload-artifact@v4
         with:
-          name: openbgi-switch-V36-nro
+          name: openbgi-switch-V39-nro
           path: dist/switch/openbgi/*.nro
           if-no-files-found: error
 
@@ -122,7 +134,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           else
             APP_VER="$(awk -F':=' '/^APP_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Makefile)"
-            APP_VER="${APP_VER:-0.36.0}"
+            APP_VER="${APP_VER:-0.39.0}"
             TAG="v${APP_VER}-run${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
