@@ -20,7 +20,7 @@
 #include "host_log.h"
 #include "host_menu.h"
 #include "host_settings.h"
-#include "host_shiori.h"
+#include "host_library.h"
 #if defined(__has_include)
 #  if __has_include("host_ffmovie_glue.h")
 #    include "host_ffmovie_glue.h"
@@ -256,7 +256,7 @@ typedef struct SwitchHost {
     uint64_t last_cursor_activity_ms;
     int cursor_hidden;
     int open_settings_req;
-    int open_shiori_req;
+    int open_library_req;
 } SwitchHost;
 
 static const char *applet_type_name(AppletType at) {
@@ -531,11 +531,12 @@ static void update_pad_state(SwitchHost *host, uint64_t now_ms) {
         host->open_settings_req = 1;
     }
 
-    /* Physical Switch X (North) with L+R opens the Shiori overlay */
+    /* Physical Switch X (North) with L+R opens the Library overlay */
     if ((st.buttons & (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_NORTH)) ==
         (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_NORTH)) {
-        host->open_shiori_req = 1;
+        host->open_library_req = 1;
     }
+
 
     if ((st.buttons & (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_START)) ==
         (OPENBGI_PAD_L1 | OPENBGI_PAD_R1 | OPENBGI_PAD_START)) {
@@ -699,7 +700,7 @@ static void perf_draw_overlay(SDL_Renderer *ren, const PerfTracker *pt) {
     }
 
     host_ui_draw_text(ren, box.x + 10, box.y + 185, 1, 148, 163, 184,
-                      "L+R+-:SET  L+R+X:SHIORI  L+R++:MENU", 0);
+                      "L+R+-:SET  L+R+X:LIBRARY  L+R++:MENU", 0);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
 }
 
@@ -989,7 +990,7 @@ static int run_game_session(SDL_Renderer *ren,
 
         char game_key[256];
         game_key_from_path(game_path, game_key, sizeof(game_key));
-        host_shiori_session_begin(game_key);
+        host_library_session_begin(game_key);
 
         bool running = true;
         uint64_t frame_num = 0;
@@ -1007,9 +1008,9 @@ static int run_game_session(SDL_Renderer *ren,
             if (host->open_settings_req) {
                 host->open_settings_req = 0;
                 audout.paused = 1;
-                host_shiori_session_tick(now_ms, 1);
+                host_library_session_tick(now_ms, 1);
                 host_settings_run_ui(ren, &host->pad, &host->pad_id, settings, nro_dir);
-                host_shiori_session_tick(SDL_GetTicks64(), 1);
+                host_library_session_tick(SDL_GetTicks64(), 1);
                 SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
                 blur_force_refresh = 1;
                 perf->last_ns = 0;
@@ -1017,12 +1018,12 @@ static int run_game_session(SDL_Renderer *ren,
                 continue;
             }
 
-            if (host->open_shiori_req) {
-                host->open_shiori_req = 0;
+            if (host->open_library_req) {
+                host->open_library_req = 0;
                 audout.paused = 1;
-                host_shiori_session_tick(now_ms, 1);
-                host_shiori_run_overlay(ren, &host->pad, &host->pad_id, game_key, 0);
-                host_shiori_session_tick(SDL_GetTicks64(), 1);
+                host_library_session_tick(now_ms, 1);
+                host_library_run_overlay(ren, &host->pad, &host->pad_id, game_key, 0);
+                host_library_session_tick(SDL_GetTicks64(), 1);
                 SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
                 blur_force_refresh = 1;
                 perf->last_ns = 0;
@@ -1030,7 +1031,7 @@ static int run_game_session(SDL_Renderer *ren,
                 continue;
             }
 
-            host_shiori_session_tick(now_ms, 0);
+            host_library_session_tick(now_ms, 0);
 
             if (!host->cursor_hidden &&
                 (now_ms - host->last_cursor_activity_ms) >= (uint64_t)settings->cursor_hide_ms) {
@@ -1253,7 +1254,7 @@ static int run_game_session(SDL_Renderer *ren,
 
             SDL_RenderPresent(ren);
         }
-        host_shiori_session_end();
+        host_library_session_end();
     }
 
     host_log_printf("Game session teardown...");
@@ -1307,7 +1308,7 @@ int main(int argc, char **argv) {
 
     HostSettings settings;
     host_settings_load(&settings, nro_dir);
-    host_shiori_init(nro_dir);
+    host_library_init(nro_dir);
 
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
 
@@ -1398,7 +1399,7 @@ int main(int argc, char **argv) {
     }
 
     host_log_printf("Final teardown...");
-    host_shiori_shutdown();
+    host_library_shutdown();
     switch_pool_destroy(&thread_pool);
     host_ui_shutdown_font();
     if (pad) {
