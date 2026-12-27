@@ -488,14 +488,16 @@ static uint32_t fs_read(void *user, void *f, void *buf, uint32_t n) {
     if (!f || !buf || n == 0) return 0;
     FILE *fp = (FILE *)f;
     size_t got = fread(buf, 1, n, fp);
-    if (got < (size_t)n && ferror(fp)) {
+    if (got < (size_t)n && (ferror(fp) || (got == 0 && feof(fp)))) {
         static uint32_t g_read_err_log = 0;
         uint32_t cnt = __atomic_add_fetch(&g_read_err_log, 1u, __ATOMIC_RELAXED);
         if (cnt <= 32u) {
-            host_log_printf("HostFiles: fread error (got=%u/%u pos=%lld feof=%d ferror=%d errno=%d)",
-                            (unsigned)got, (unsigned)n, (long long)ftello(fp), feof(fp), ferror(fp), errno);
+            struct stat st;
+            long long flen = (fstat(fileno(fp), &st) == 0) ? (long long)st.st_size : -1LL;
+            host_log_printf("HostFiles: fread short/fail (got=%u/%u pos=%lld flen=%lld feof=%d ferror=%d errno=%d)",
+                            (unsigned)got, (unsigned)n, (long long)ftello(fp), flen, feof(fp), ferror(fp), errno);
         }
-        clearerr(fp);
+        if (ferror(fp)) clearerr(fp);
     }
     return (uint32_t)got;
 }
