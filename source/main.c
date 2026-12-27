@@ -25,6 +25,7 @@
 #define SCREEN_H 720
 #define BLUR_W 160
 #define BLUR_H 90
+#define BLUR_BG_HEIGHT_PCT 68 /* Sample upper 68% scene background; exclude bottom VN text box */
 #define PERF_HISTORY 120
 #define MAX_ACCUM_DIRTY 32
 
@@ -313,11 +314,7 @@ typedef struct SwitchAudout {
     int16_t src_buf[AUDOUT_SRC_CAP * 2];
     int src_count;
     uint32_t frac_pos;
-    uint32_t pushes;
-    uint32_t silent_streak;
-    int seen_nonzero;
-    int reported_drop;
-    uint32_t heartbeats;
+    uint32_t err_logs;
 } SwitchAudout;
 
 static int switch_audout_init(SwitchAudout *ao) {
@@ -415,8 +412,8 @@ static void switch_audout_pump(SwitchAudout *ao, OpenBGI_t *engine) {
         u32 count = 0;
         Result rc = audoutGetReleasedAudioOutBuffer(&released, &count);
         if (R_FAILED(rc)) {
-            if (ao->heartbeats < 30u) {
-                ao->heartbeats++;
+            if (ao->err_logs < 20u) {
+                ao->err_logs++;
                 host_log_printf("audoutGetReleasedAudioOutBuffer FAILED: 0x%x", (unsigned)rc);
             }
             break;
@@ -430,41 +427,11 @@ static void switch_audout_pump(SwitchAudout *ao, OpenBGI_t *engine) {
 
         rc = audoutAppendAudioOutBuffer(released);
         if (R_FAILED(rc)) {
-            if (ao->heartbeats < 30u) {
-                ao->heartbeats++;
+            if (ao->err_logs < 20u) {
+                ao->err_logs++;
                 host_log_printf("audoutAppendAudioOutBuffer FAILED: 0x%x", (unsigned)rc);
             }
             break;
-        }
-
-        ao->pushes++;
-        int peak = 0;
-        for (int i = 0; i < AUDOUT_BUF_FRAMES * 2; ++i) {
-            int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
-            if (v > peak) peak = v;
-        }
-        if (peak > 0) {
-            if (!ao->seen_nonzero) {
-                ao->seen_nonzero = 1;
-                host_log_printf("Audio(audout): first non-zero PCM on buf #%u (peak=%d)",
-                                (unsigned)ao->pushes, peak);
-            } else if (ao->reported_drop) {
-                ao->reported_drop = 0;
-                host_log_printf("Audio(audout): PCM resumed on buf #%u (peak=%d)",
-                                (unsigned)ao->pushes, peak);
-            }
-            ao->silent_streak = 0;
-        } else {
-            ao->silent_streak++;
-            if (ao->seen_nonzero && !ao->reported_drop && ao->silent_streak >= 50u) {
-                ao->reported_drop = 1;
-                host_log_printf("Audio(audout): PCM dropped to silence for >1s at buf #%u",
-                                (unsigned)ao->pushes);
-            }
-        }
-        if ((ao->pushes % 120u) == 0u && ao->heartbeats < 30u) {
-            ao->heartbeats++;
-            host_log_printf("Audio(audout): buf #%u peak=%d", (unsigned)ao->pushes, peak);
         }
     }
 }
@@ -706,8 +673,10 @@ static void perf_draw_overlay(SDL_Renderer *ren, const PerfTracker *pt) {
 static void downsample_frame_to_blur_src(const OpenBGI_Frame_t *frame, uint32_t *out_argb) {
     if (!frame || !frame->pixels || frame->width <= 0 || frame->height <= 0 || !out_argb) return;
     const uint8_t *base = (const uint8_t *)frame->pixels;
+    int bg_h = (frame->height * BLUR_BG_HEIGHT_PCT) / 100;
+    if (bg_h < 1) bg_h = frame->height;
     for (int y = 0; y < BLUR_H; ++y) {
-        int sy = (y * frame->height) / BLUR_H;
+        int sy = (y * bg_h) / BLUR_H;
         const uint8_t *srow = base + (size_t)sy * (size_t)frame->pitch;
         uint32_t *drow = out_argb + (size_t)y * (size_t)BLUR_W;
         if (frame->bpp == 16) {
@@ -730,9 +699,13 @@ static void downsample_frame_to_blur_src(const OpenBGI_Frame_t *frame, uint32_t 
     }
 }
 
-/* Zero-CPU GPU multi-pass bilinear pyramid blur using render-target textures */
+/* Zero-CPU GPU multi-pass bilinear pyramid blur using render-target textures.
+ * Samples only the upper background region (excluding the bottom VN text box)
+ * so dialogue text and UI never bleed into the blurred 4:3 pillarbox sidebars. */
 static void gpu_blur_update(SDL_Renderer *ren,
                             SDL_Texture *fb_tex,
+                            int fb_w,
+                            int fb_h,
                             SDL_Texture *rt_a,
                             SDL_Texture *rt_b,
                             int blur_strength) {
@@ -740,12 +713,15 @@ static void gpu_blur_update(SDL_Renderer *ren,
     int down_div = 2 + (blur_strength / 3); /* 2..7 -> tiny bilinear pyramid */
     int mid_w = clampi(BLUR_W / down_div, 16, BLUR_W);
     int mid_h = clampi(BLUR_H / down_div, 10, BLUR_H);
+    int bg_h = (fb_h * BLUR_BG_HEIGHT_PCT) / 100;
+    if (bg_h < 1) bg_h = fb_h;
+    SDL_Rect bg_src = { 0, 0, fb_w, bg_h };
     SDL_Rect full_a = { 0, 0, BLUR_W, BLUR_H };
     SDL_Rect sub_b = { 0, 0, mid_w, mid_h };
 
     SDL_SetRenderTarget(ren, rt_a);
     SDL_RenderSetLogicalSize(ren, 0, 0);
-    SDL_RenderCopy(ren, fb_tex, NULL, &full_a);
+    SDL_RenderCopy(ren, fb_tex, &bg_src, &full_a);
 
     for (int i = 0; i < passes; ++i) {
         SDL_SetRenderTarget(ren, rt_b);
@@ -1020,10 +996,11 @@ static int run_game_session(SDL_Renderer *ren,
                 } else if (frame->changes > 0 && dirty_count >= 0) {
                     int edge_l = frame->width / 5;
                     int edge_r = frame->width - edge_l;
+                    int bg_h = (frame->height * BLUR_BG_HEIGHT_PCT) / 100;
                     for (int i = 0; i < frame->changes; ++i) {
                         OpenBGI_Rect_t cr = frame->change[i];
                         if (cr.w <= 0 || cr.h <= 0) continue;
-                        if (cr.x < edge_l || (cr.x + cr.w) > edge_r) edge_dirty = 1;
+                        if (cr.y < bg_h && (cr.x < edge_l || (cr.x + cr.w) > edge_r)) edge_dirty = 1;
                         if (dirty_count < MAX_ACCUM_DIRTY) {
                             dirty_rects[dirty_count].x = cr.x;
                             dirty_rects[dirty_count].y = cr.y;
@@ -1144,7 +1121,7 @@ static int run_game_session(SDL_Renderer *ren,
                 if (has_sidebars && settings->sidebar_mode == SIDEBAR_MODE_BLUR &&
                     fb_tex && (edge_dirty || blur_force_refresh)) {
                     if (gpu_blur_ok) {
-                        gpu_blur_update(ren, fb_tex, blur_rt_a, blur_rt_b, settings->blur_strength);
+                        gpu_blur_update(ren, fb_tex, frame->width, frame->height, blur_rt_a, blur_rt_b, settings->blur_strength);
                         blur_has_data = 1;
                         blur_force_refresh = 0;
                     } else if (blur_cpu_tex) {
