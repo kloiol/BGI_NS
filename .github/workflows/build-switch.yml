@@ -73,24 +73,28 @@ jobs:
             VORBIS_BACKEND="stb"
           fi
           if aarch64-none-elf-pkg-config --exists libavformat libavcodec libswscale libswresample libavutil 2>/dev/null; then
-            if grep -qE 'ifeq \(\$\(MOVIES\),system\)' external/openbgi/Makefile; then
-              MOVIES_BACKEND="system"
-            elif grep -qE 'ifeq \(\$\(MOVIES\),auto\)|MOVIES[[:space:]]*\?=[[:space:]]*auto' external/openbgi/Makefile; then
-              MOVIES_BACKEND="auto"
-            else
-              MOVIES_BACKEND="ffmpeg"
-            fi
+            MOVIES_BACKEND="ffmpeg"
           else
             MOVIES_BACKEND="none"
           fi
+          echo "=== OpenBGI Makefile MOVIES/FFMPEG rules ==="
+          grep -n -E "MOVIES|FFMPEG" external/openbgi/Makefile || true
           echo "Using OpenBGI Vorbis backend: ${VORBIS_BACKEND}"
           echo "Using OpenBGI Movies backend: ${MOVIES_BACKEND}"
           make -C external/openbgi -j"$(nproc)" \
             PLATFORM=posix ARCH=arm64 CROSS=aarch64-none-elf- \
             PKG_CONFIG=aarch64-none-elf-pkg-config PKG_STATIC=--static \
+            FFMPEG_PREFIX=/opt/devkitpro/portlibs/switch \
             VORBIS="${VORBIS_BACKEND}" MOVIES="${MOVIES_BACKEND}" LAUNCHER=0 TOOLS=0 GL=0 ICON= \
             OPT="-O3 -Wno-maybe-uninitialized -Wno-deprecated-declarations -fomit-frame-pointer -ftree-vectorize -ffunction-sections -fdata-sections -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE" \
             bin/linux/libopenbgi-arm64.a
+          if [ "${MOVIES_BACKEND}" = "ffmpeg" ]; then
+            if ! aarch64-none-elf-nm -u external/openbgi/bin/linux/libopenbgi-arm64.a | grep -qE "avformat_open_input|avcodec_send_packet"; then
+              echo "ERROR: libopenbgi-arm64.a was built without FFmpeg symbols!"
+              exit 1
+            fi
+            echo "Verified: libopenbgi-arm64.a references FFmpeg symbols."
+          fi
 
       - name: Build Switch .nro
         run: |
@@ -106,7 +110,7 @@ jobs:
       - name: Upload .nro artifact
         uses: actions/upload-artifact@v4
         with:
-          name: openbgi-switch-V25-nro
+          name: openbgi-switch-V27-nro
           path: dist/switch/openbgi/*.nro
           if-no-files-found: error
 
@@ -118,7 +122,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           else
             APP_VER="$(awk -F':=' '/^APP_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Makefile)"
-            APP_VER="${APP_VER:-0.25.0}"
+            APP_VER="${APP_VER:-0.27.0}"
             TAG="v${APP_VER}-run${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
