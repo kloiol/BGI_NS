@@ -4571,6 +4571,67 @@ def patch_movie_diagnostics(root: Path) -> None:
             mp.write_text(ms, encoding="utf-8")
 
 
+
+def patch_invalid_bitmap_guard(root: Path) -> None:
+    """V33: Guard 'One of the specified bitmaps' (e.g. SubaHibi bsctrl._bp opcode $905C
+    passing [3585, -1]) so an invalid/sentinel -1 bitmap logs a warning and returns 0
+    instead of terminating the game with a fatal Error!! dialog."""
+    src_dir = root / "src"
+    if not src_dir.exists():
+        return
+    hits = 0
+    for cfile in sorted(src_dir.rglob("*.c")):
+        txt = cfile.read_text(encoding="utf-8", errors="ignore")
+        if "One of the specified bitmaps" not in txt:
+            continue
+        if "openbgi-gfx: ignoring invalid bitmap" in txt:
+            continue
+        rel = cfile.relative_to(root).as_posix()
+        print(f"patch_invalid_bitmap_guard: found in {rel}")
+
+        lines = txt.splitlines()
+        for idx, ln in enumerate(lines):
+            if "One of the specified bitmaps" in ln:
+                lo = max(0, idx - 20)
+                hi = min(len(lines), idx + 15)
+                print(f"=== {rel}:{lo+1}-{hi} ===")
+                print("\n".join(lines[lo:hi]))
+                print(f"=== end {rel} ===")
+
+        if "#include <stdio.h>" not in txt:
+            txt = "#include <stdio.h>\n" + txt
+
+        def _repl_stmt(m: re.Match) -> str:
+            nonlocal hits
+            pos = m.start()
+            fn_start = txt.rfind("\nstatic ", 0, pos)
+            if fn_start < 0:
+                fn_start = max(0, pos - 2000)
+            fn_end = txt.find("\n}\n", pos)
+            if fn_end < 0:
+                fn_end = min(len(txt), pos + 2000)
+            fn_body = txt[fn_start:fn_end]
+            push_stmt = "Thread_Push(t, 0); " if "Thread_Push(" in fn_body else ""
+            hits += 1
+            return (
+                '{ fprintf(stderr, "openbgi-gfx: ignoring invalid bitmap error (non-fatal)\\n"); '
+                'fflush(stderr); ' + push_stmt + 'return 0; }'
+            )
+
+        # Match either `return Func(... "One of the specified bitmaps" ...);`
+        # OR `Func(... "One of the specified bitmaps" ...);` optionally followed by `return ...;`
+        pat = re.compile(
+            r"(?:\breturn\s+(?!if\b|while\b|for\b)[A-Za-z_][A-Za-z0-9_]*\s*\([^;{}()]*One of the specified bitmaps[^;{}()]*\)\s*;"
+            r"|\b(?!if\b|while\b|for\b|return\b)[A-Za-z_][A-Za-z0-9_]*\s*\([^;{}()]*One of the specified bitmaps[^;{}()]*\)\s*;(?:\s*return\s+[^;{}]+;)?)",
+            flags=re.DOTALL,
+        )
+        new_txt, n = pat.subn(_repl_stmt, txt)
+        if n > 0:
+            cfile.write_text(new_txt, encoding="utf-8")
+            print(f"patch_invalid_bitmap_guard: patched {n} site(s) in {rel}")
+    print(f"patch_invalid_bitmap_guard: total patched={hits}")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit(f"Usage: {sys.argv[0]} <openbgi_dir>")
@@ -4600,6 +4661,7 @@ def main() -> None:
     patch_cursor_hide_preserve_pos(root)
     generate_ffmovie_glue(root)
     patch_movie_diagnostics(root)
+    patch_invalid_bitmap_guard(root)
     print(f"Patched OpenBGI 1.644 + Switch V15 ultra-performance optimizations in {root}")
 
 
