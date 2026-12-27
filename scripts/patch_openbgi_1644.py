@@ -4268,6 +4268,137 @@ def patch_v15_lockfree_and_modes(root: Path) -> None:
         bmp.write_text(bms, encoding="utf-8")
 
 
+
+def patch_cursor_hide_preserve_pos(root: Path) -> None:
+    """V28: Intercept OpenBGI_PointerPlace(-30001/-30002) to hide/show the cursor
+    without moving its coordinates to (-100, -100) / top-left corner."""
+    # 1. Locate OpenBGI_PointerPlace in src/
+    pp_file = None
+    for p in (root / "src").rglob("*.c"):
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        if "OpenBGI_PointerPlace(" in txt and "OpenBGI_PointerPlace(" in txt:
+            if re.search(r"void\s+OpenBGI_PointerPlace\s*\(", txt):
+                pp_file = p
+                break
+    if pp_file is None:
+        print("patch_cursor_hide_preserve_pos: OpenBGI_PointerPlace not found, skipping")
+        return
+
+    s = pp_file.read_text(encoding="utf-8")
+    if "g_bgi_cursor_force_hide" not in s:
+        m = re.search(
+            r"(void\s+OpenBGI_PointerPlace\s*\(\s*OpenBGI_t\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*int\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*int\s+([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\{)",
+            s,
+        )
+        if m:
+            o_var, x_var, y_var = m.group(2), m.group(3), m.group(4)
+            inject = (
+                "int g_bgi_cursor_force_hide = 0;\n\n"
+                + m.group(1)
+                + "\n"
+                + f"\tif({x_var} == -30001 && {y_var} == -30001)\n"
+                + "\t{\n"
+                + "\t\tg_bgi_cursor_force_hide = 1;\n"
+                + f"\t\tif({o_var})\n"
+                + f"\t\t\t{o_var}->screen.dirtyAll = 1;\n"
+                + "\t\treturn;\n"
+                + "\t}\n"
+                + f"\tif({x_var} == -30002 && {y_var} == -30002)\n"
+                + "\t{\n"
+                + "\t\tg_bgi_cursor_force_hide = 0;\n"
+                + f"\t\tif({o_var})\n"
+                + f"\t\t\t{o_var}->screen.dirtyAll = 1;\n"
+                + "\t\treturn;\n"
+                + "\t}\n"
+                + "\tg_bgi_cursor_force_hide = 0;\n"
+            )
+            # Check if o->screen.dirtyAll exists in codebase; if not, omit that line safely
+            has_dirty_all = any(
+                "dirtyAll" in fp.read_text(encoding="utf-8", errors="ignore")
+                for fp in (root / "src/include").rglob("*.h")
+            )
+            if not has_dirty_all:
+                inject = inject.replace(f"\t\tif({o_var})\n\t\t\t{o_var}->screen.dirtyAll = 1;\n", "")
+            s = s[:m.start()] + inject + s[m.end():]
+            pp_file.write_text(s, encoding="utf-8")
+            print(f"patch_cursor_hide_preserve_pos: patched OpenBGI_PointerPlace in {pp_file.relative_to(root)} (dirtyAll={has_dirty_all})")
+
+    # 2. Suppress cursor drawing in src/sys/cursor.c when g_bgi_cursor_force_hide is set
+    cur_p = root / "src/sys/cursor.c"
+    if cur_p.exists():
+        cs = cur_p.read_text(encoding="utf-8")
+        if "g_bgi_cursor_force_hide" not in cs:
+            decl = "extern int g_bgi_cursor_force_hide;\n"
+            patched_any = False
+            for fn_pat in [
+                r"(void\s+Cursor_(?:Draw|Paint|Blit|Render|Composite|Overlay|Show)[A-Za-z0-9_]*\s*\([^)]*\)\s*\{)",
+                r"(int\s+Cursor_(?:Draw|Paint|Blit|Render|Composite|Overlay|Visible|IsVisible)[A-Za-z0-9_]*\s*\([^)]*\)\s*\{)",
+            ]:
+                for mm in list(re.finditer(fn_pat, cs)):
+                    sig = mm.group(1)
+                    ret_stmt = "\treturn 0;\n" if sig.startswith("int") else "\treturn;\n"
+                    cs = cs.replace(sig, sig + "\n\tif(g_bgi_cursor_force_hide)\n" + ret_stmt, 1)
+                    patched_any = True
+                    print(f"patch_cursor_hide_preserve_pos: hooked {sig.splitlines()[0]}")
+            if patched_any:
+                cs = decl + cs
+                cur_p.write_text(cs, encoding="utf-8")
+            else:
+                print("patch_cursor_hide_preserve_pos: no Cursor_Draw/Visible function matched in cursor.c")
+
+
+def patch_movie_diagnostics(root: Path) -> None:
+    """V28: Add clean runtime openbgi-movie: diagnostics in src/gfx/movie.c
+    so openbgi_crashlog.txt shows movie open/demux/codec results."""
+    mp = root / "src/gfx/movie.c"
+    if not mp.exists():
+        print("patch_movie_diagnostics: src/gfx/movie.c not found")
+        return
+    ms = mp.read_text(encoding="utf-8")
+    if "openbgi-movie:" in ms:
+        return
+    if "#include <stdio.h>" not in ms:
+        ms = "#include <stdio.h>\n" + ms
+
+    # Log every top-level Movie_* function entry that takes a const char* path/name
+    count = 0
+    for m in list(re.finditer(
+        r"((?:static\s+)?(?:int|void|Movie_t\s*\*)\s+(Movie_[A-Za-z0-9_]+)\s*\([^)]*const\s+char\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)[^)]*\)\s*\{)",
+        ms,
+    )):
+        sig, fname, pname = m.group(1), m.group(2), m.group(3)
+        hook = (
+            sig
+            + "\n\tfprintf(stderr, \"openbgi-movie: %s('%s')\\n\", \""
+            + fname
+            + "\", "
+            + pname
+            + " ? "
+            + pname
+            + " : \"(null)\"); fflush(stderr);\n"
+        )
+        ms = ms.replace(sig, hook, 1)
+        count += 1
+        print(f"patch_movie_diagnostics: hooked {fname}({pname})")
+
+    # Log avformat_open_input / avcodec_find_decoder / avcodec_open2 outcomes if present
+    for api in ["avformat_open_input", "avformat_find_stream_info", "avcodec_open2"]:
+        pat = re.compile(rf"([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*{api}\s*\(([^;]+)\);")
+        def _repl_rc(mm: re.Match, api_name: str = api) -> str:
+            indent, var, args = mm.group(1), mm.group(2), mm.group(3)
+            return (
+                f"{indent}{var} = {api_name}({args});\n"
+                f"{indent}fprintf(stderr, \"openbgi-movie: {api_name} -> %d\\n\", (int){var}); fflush(stderr);"
+            )
+        ms, n = pat.subn(_repl_rc, ms)
+        if n:
+            print(f"patch_movie_diagnostics: instrumented {n}x {api}")
+            count += n
+
+    if count > 0:
+        mp.write_text(ms, encoding="utf-8")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit(f"Usage: {sys.argv[0]} <openbgi_dir>")
@@ -4294,6 +4425,8 @@ def main() -> None:
     patch_v15_loader_and_codecs(root)
     patch_v15_fast_blitters_and_glyphs(root)
     patch_v15_lockfree_and_modes(root)
+    patch_cursor_hide_preserve_pos(root)
+    patch_movie_diagnostics(root)
     print(f"Patched OpenBGI 1.644 + Switch V15 ultra-performance optimizations in {root}")
 
 

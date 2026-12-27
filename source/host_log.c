@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static FILE *g_log_fp = NULL;
@@ -25,22 +26,83 @@ static void copy_str(char *dst, size_t dst_size, const char *src) {
     dst[len] = '\0';
 }
 
+static int dir_exists_local(const char *path) {
+    struct stat st;
+    return (path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+
+static void canonicalize_sdmc_dir(const char *in, char *out, size_t out_size) {
+    char tmp[512];
+    size_t j = 0;
+    if (!in) { out[0] = '\0'; return; }
+    while (*in == ' ' || *in == '\t' || *in == '"') in++;
+    size_t len = strlen(in);
+    while (len > 0 && (in[len - 1] == ' ' || in[len - 1] == '\t' || in[len - 1] == '"')) len--;
+    for (size_t i = 0; i < len && j + 1 < sizeof(tmp); ++i) {
+        char c = (in[i] == '\\') ? '/' : in[i];
+        tmp[j++] = c;
+    }
+    tmp[j] = '\0';
+
+    /* Strip duplicate leading slashes after sdmc: */
+    char norm[512];
+    if (strncmp(tmp, "sdmc:", 5) == 0) {
+        const char *rest = tmp + 5;
+        while (*rest == '/') rest++;
+        snprintf(norm, sizeof(norm), "sdmc:/%s", rest);
+    } else if (tmp[0] == '/') {
+        const char *rest = tmp;
+        while (*rest == '/') rest++;
+        snprintf(norm, sizeof(norm), "sdmc:/%s", rest);
+    } else {
+        copy_str(norm, sizeof(norm), tmp);
+    }
+
+    size_t nlen = strlen(norm);
+    while (nlen > 6 && norm[nlen - 1] == '/') {
+        norm[--nlen] = '\0';
+    }
+    copy_str(out, out_size, norm);
+}
+
 void host_log_resolve_nro_dir(const char *argv0, const char *fallback_dir, char *out_dir, size_t out_size) {
     if (!out_dir || out_size == 0) return;
+    const char *fb = (fallback_dir && fallback_dir[0]) ? fallback_dir : "sdmc:/switch/openbgi";
+    char candidate[512];
+    candidate[0] = '\0';
+
     if (argv0 && argv0[0] != '\0') {
-        const char *slash = strrchr(argv0, '/');
-        const char *bslash = strrchr(argv0, '\\');
-        const char *sep = slash;
-        if (bslash && (!sep || bslash > sep)) sep = bslash;
-        if (sep && sep > argv0) {
-            size_t len = (size_t)(sep - argv0);
-            if (len >= out_size) len = out_size - 1;
-            memcpy(out_dir, argv0, len);
-            out_dir[len] = '\0';
-            return;
+        char clean[512];
+        canonicalize_sdmc_dir(argv0, clean, sizeof(clean));
+        char *sep = strrchr(clean, '/');
+        if (sep && sep > clean) {
+            *sep = '\0';
+            canonicalize_sdmc_dir(clean, candidate, sizeof(candidate));
         }
     }
-    copy_str(out_dir, out_size, fallback_dir ? fallback_dir : "sdmc:/switch/openbgi");
+
+    if (candidate[0] == '\0' || strncmp(candidate, "sdmc:/", 6) != 0) {
+        char cwd[512];
+        if (getcwd(cwd, sizeof(cwd)) != NULL && cwd[0] != '\0') {
+            canonicalize_sdmc_dir(cwd, candidate, sizeof(candidate));
+        }
+    }
+
+    if (candidate[0] != '\0' && strncmp(candidate, "sdmc:/", 6) == 0 && dir_exists_local(candidate)) {
+        char cand_games[640];
+        char fb_games[640];
+        snprintf(cand_games, sizeof(cand_games), "%s/games", candidate);
+        snprintf(fb_games, sizeof(fb_games), "%s/games", fb);
+        /* If launched from another folder (e.g., Sphaira/DBI in /switch/) while games live in sdmc:/switch/openbgi/games, use the canonical folder */
+        if (!dir_exists_local(cand_games) && dir_exists_local(fb_games)) {
+            copy_str(out_dir, out_size, fb);
+            return;
+        }
+        copy_str(out_dir, out_size, candidate);
+        return;
+    }
+
+    copy_str(out_dir, out_size, fb);
 }
 
 static void flush_hard(void) {
@@ -102,7 +164,7 @@ void host_log_init(const char *nro_dir) {
         strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_now);
     }
 
-    host_log_printf("=== OpenBGI Switch V27 session start (%s) ===", tbuf);
+    host_log_printf("=== OpenBGI Switch V28 session start (%s) ===", tbuf);
     host_log_printf("Log path: %s", log_path);
 }
 

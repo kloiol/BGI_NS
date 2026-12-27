@@ -1,8 +1,8 @@
-# OpenBGI Switch (V27 — Ultra-Performance Release)
+# OpenBGI Switch (V28 — Ultra-Performance Release)
 
 Native Nintendo Switch (`.nro`) host wired directly to [Cytlan/openbgi](https://github.com/Cytlan/openbgi) v1.0 (`include/openbgi.h`) using `devkitA64`, `libnx`, `switch-sdl2`, `switch-freetype`, and `switch-libvorbis`.
 
-## What's New in V27 (Next-Tier Engine & Host Optimizations)
+## What's New in V28 (Next-Tier Engine & Host Optimizations)
 
 - **Zero-Thrash Persistent `64 MB` Asset Staging Pool & Direct `CompressedBG v2` Output**: Eliminates per-asset `64 MB` `malloc`/`free` calls in `WaitLoader` and decodes 8-aligned 32-bit `CompressedBG v2` CGs directly into destination buffers without intermediate multi-megabyte allocations or repacking loops.
 - **Multi-Core Parallel `CompressedBG v2` + 9-Bit LUT-Huffman + Fixed-Point Chroma**: Decodes 8-pixel DCT row bands across all 3 Switch worker cores in parallel, replaces 1-bit Huffman tree walks in `cbg.c` / `cbg2.c` with `O(1)` 9-bit lookup tables, and replaces per-pixel float YCbCr conversion with exact integer lookup tables.
@@ -25,9 +25,9 @@ Native Nintendo Switch (`.nro`) host wired directly to [Cytlan/openbgi](https://
 
 ## Building on GitHub Actions
 
-1. Extract `openbgi-switch-V27.zip` and push its contents to your GitHub repository.
+1. Extract `openbgi-switch-V28.zip` and push its contents to your GitHub repository.
 2. Run **Build Switch NRO** in the **Actions** tab (it runs automatically on pushes to `main`).
-3. Download `openbgi-switch.nro` from the repository's **Releases** tab or the `openbgi-switch-V27-nro` workflow artifact.
+3. Download `openbgi-switch.nro` from the repository's **Releases** tab or the `openbgi-switch-V28-nro` workflow artifact.
 
 ## Running an Owned BGI Visual Novel on Atmosphere
 
