@@ -577,10 +577,11 @@ def patch_ops_gfx2_c(root: Path) -> None:
     handler = (
         "/* 92 1B (1.640 on): dst, src, radius ->\n"
         " * Separable O(1) AlphaDilate:\n"
-        " * Dilate src (PM_ARGB32) alpha by box radius (1..3) into a new PM_GRAY8\n"
-        " * bitmap (src.w + 16) x (src.h + 16) centered at (8, 8), then erase the\n"
-        " * interior using src alpha (outline / glow mask).\n"
-        " * V15: Zero per-frame heap allocations, empty-line fast skip, and margin-only clear. */\n"
+        " * Dilate src (PM_ARGB32 / PM_RGB32 / PM_GRAY8) alpha by box radius (0..8)\n"
+        " * into a new PM_GRAY8 bitmap (src.w + 16) x (src.h + 16) centered at (8, 8),\n"
+        " * then erase the interior using src alpha (outline / glow mask).\n"
+        " * V34: Supports full 0..8 HD radii (32-bit accumulators, zero overflow) and\n"
+        " * all source pixel modes so dstNo is always created for bsctrl._bp / snsctrl._bp. */\n"
         "static int Opcode_Gfx2_AlphaDilate(OpenBGI_t* o, Thread_t* t)\n"
         "{\n"
         "\tint radius = (int)Thread_Pop(t);\n"
@@ -588,16 +589,30 @@ def patch_ops_gfx2_c(root: Path) -> None:
         "\tint dstNo = (int)Thread_Pop(t);\n"
         "\tBmp_t src, dst;\n"
         "\tuint8_t *alphaBuf, *padRow, *rowInk;\n"
-        "\tuint16_t *scratch16, *ring, *curRow, *colAcc;\n"
+        "\tuint32_t *scratch32, *ring, *curRow, *colAcc;\n"
         "\tsize_t needAlpha, needInk, needPad, needScratch;\n"
         "\tint w, h, win, outW, minY, maxY, x, y, uy, k, slot;\n"
         "\tint dstY0, dstY1, leftMargin, rightStart;\n"
-        "\tif(radius < 1 || radius > 3)\n"
+        "\tif(!BmpMgr_GetInfo(o->gfx.bmpMgr, &src, srcNo) || !src.pixels || src.w <= 0 || src.h <= 0)\n"
+        "\t{\n"
+        "\t\tint32_t base[2];\n"
+        "\t\tif(BmpMgr_GetBaseSize(o->gfx.bmpMgr, base, srcNo) && base[0] > 0 && base[1] > 0 &&\n"
+        "\t\t   BmpMgr_Create(o->gfx.bmpMgr, dstNo, (int)base[0] + 16, (int)base[1] + 16, PM_GRAY8) &&\n"
+        "\t\t   BmpMgr_GetInfo(o->gfx.bmpMgr, &dst, dstNo) && dst.pixels)\n"
+        "\t\t\tmemset(dst.pixels, 0, (size_t)dst.pitch * (size_t)dst.h);\n"
         "\t\treturn 0;\n"
-        "\tif(!BmpMgr_GetInfo(o->gfx.bmpMgr, &src, srcNo) || src.mode != PM_ARGB32 || !src.pixels || src.w <= 0 || src.h <= 0)\n"
-        "\t\treturn 0;\n"
+        "\t}\n"
         "\tw = src.w;\n"
         "\th = src.h;\n"
+        "\tif(radius <= 0 || (src.mode != PM_ARGB32 && src.mode != PM_RGB32 && src.mode != PM_GRAY8))\n"
+        "\t{\n"
+        "\t\tif(BmpMgr_Create(o->gfx.bmpMgr, dstNo, w + 16, h + 16, PM_GRAY8) &&\n"
+        "\t\t   BmpMgr_GetInfo(o->gfx.bmpMgr, &dst, dstNo) && dst.pixels)\n"
+        "\t\t\tmemset(dst.pixels, 0, (size_t)dst.pitch * (size_t)dst.h);\n"
+        "\t\treturn 0;\n"
+        "\t}\n"
+        "\tif(radius > 8)\n"
+        "\t\tradius = 8;\n"
         "\tneedAlpha = (size_t)w * (size_t)h;\n"
         "\tneedInk = (size_t)h;\n"
         "\tif(o->perf.dilateAlphaCap < needAlpha)\n"
@@ -615,47 +630,81 @@ def patch_ops_gfx2_c(root: Path) -> None:
         "\talphaBuf = o->perf.dilateAlpha;\n"
         "\trowInk = o->perf.dilateRowInk;\n"
         "\tif(!alphaBuf || !rowInk)\n"
+        "\t{\n"
+        "\t\tif(BmpMgr_Create(o->gfx.bmpMgr, dstNo, w + 16, h + 16, PM_GRAY8) &&\n"
+        "\t\t   BmpMgr_GetInfo(o->gfx.bmpMgr, &dst, dstNo) && dst.pixels)\n"
+        "\t\t\tmemset(dst.pixels, 0, (size_t)dst.pitch * (size_t)dst.h);\n"
         "\t\treturn 0;\n"
+        "\t}\n"
         "\tminY = h;\n"
         "\tmaxY = -1;\n"
-        "\tfor(y = 0; y < h; y++)\n"
+        "\tif(src.mode == PM_ARGB32)\n"
         "\t{\n"
-        "\t\tconst uint32_t* srow = (const uint32_t*)(src.pixels + (size_t)y * (size_t)src.pitch);\n"
-        "\t\tuint8_t* arow = alphaBuf + (size_t)y * (size_t)w;\n"
-        "\t\tuint32_t rowOr = 0;\n"
-        "\t\tfor(x = 0; x + 4 <= w; x += 4)\n"
+        "\t\tfor(y = 0; y < h; y++)\n"
         "\t\t{\n"
-        "\t\t\tuint32_t p0 = srow[x], p1 = srow[x + 1], p2 = srow[x + 2], p3 = srow[x + 3];\n"
-        "\t\t\tuint32_t m = (p0 | p1 | p2 | p3) >> 24;\n"
-        "\t\t\tif(!m)\n"
+        "\t\t\tconst uint32_t* srow = (const uint32_t*)(src.pixels + (size_t)y * (size_t)src.pitch);\n"
+        "\t\t\tuint8_t* arow = alphaBuf + (size_t)y * (size_t)w;\n"
+        "\t\t\tuint32_t rowOr = 0;\n"
+        "\t\t\tfor(x = 0; x + 4 <= w; x += 4)\n"
         "\t\t\t{\n"
-        "\t\t\t\tarow[x] = 0;\n"
-        "\t\t\t\tarow[x + 1] = 0;\n"
-        "\t\t\t\tarow[x + 2] = 0;\n"
-        "\t\t\t\tarow[x + 3] = 0;\n"
+        "\t\t\t\tuint32_t p0 = srow[x], p1 = srow[x + 1], p2 = srow[x + 2], p3 = srow[x + 3];\n"
+        "\t\t\t\tuint32_t m = (p0 | p1 | p2 | p3) >> 24;\n"
+        "\t\t\t\tif(!m)\n"
+        "\t\t\t\t{\n"
+        "\t\t\t\t\tarow[x] = 0;\n"
+        "\t\t\t\t\tarow[x + 1] = 0;\n"
+        "\t\t\t\t\tarow[x + 2] = 0;\n"
+        "\t\t\t\t\tarow[x + 3] = 0;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\telse\n"
+        "\t\t\t\t{\n"
+        "\t\t\t\t\tarow[x] = (uint8_t)(p0 >> 24);\n"
+        "\t\t\t\t\tarow[x + 1] = (uint8_t)(p1 >> 24);\n"
+        "\t\t\t\t\tarow[x + 2] = (uint8_t)(p2 >> 24);\n"
+        "\t\t\t\t\tarow[x + 3] = (uint8_t)(p3 >> 24);\n"
+        "\t\t\t\t\trowOr |= m;\n"
+        "\t\t\t\t}\n"
         "\t\t\t}\n"
-        "\t\t\telse\n"
+        "\t\t\tfor(; x < w; x++)\n"
         "\t\t\t{\n"
-        "\t\t\t\tarow[x] = (uint8_t)(p0 >> 24);\n"
-        "\t\t\t\tarow[x + 1] = (uint8_t)(p1 >> 24);\n"
-        "\t\t\t\tarow[x + 2] = (uint8_t)(p2 >> 24);\n"
-        "\t\t\t\tarow[x + 3] = (uint8_t)(p3 >> 24);\n"
-        "\t\t\t\trowOr |= m;\n"
+        "\t\t\t\tuint32_t a = srow[x] >> 24;\n"
+        "\t\t\t\tarow[x] = (uint8_t)a;\n"
+        "\t\t\t\trowOr |= a;\n"
+        "\t\t\t}\n"
+        "\t\t\trowInk[y] = (uint8_t)(rowOr != 0);\n"
+        "\t\t\tif(rowOr)\n"
+        "\t\t\t{\n"
+        "\t\t\t\tif(y < minY)\n"
+        "\t\t\t\t\tminY = y;\n"
+        "\t\t\t\tmaxY = y;\n"
         "\t\t\t}\n"
         "\t\t}\n"
-        "\t\tfor(; x < w; x++)\n"
+        "\t}\n"
+        "\telse if(src.mode == PM_GRAY8)\n"
+        "\t{\n"
+        "\t\tfor(y = 0; y < h; y++)\n"
         "\t\t{\n"
-        "\t\t\tuint32_t a = srow[x] >> 24;\n"
-        "\t\t\tarow[x] = (uint8_t)a;\n"
-        "\t\t\trowOr |= a;\n"
+        "\t\t\tconst uint8_t* srow = src.pixels + (size_t)y * (size_t)src.pitch;\n"
+        "\t\t\tuint8_t* arow = alphaBuf + (size_t)y * (size_t)w;\n"
+        "\t\t\tuint32_t rowOr = 0;\n"
+        "\t\t\tmemcpy(arow, srow, (size_t)w);\n"
+        "\t\t\tfor(x = 0; x < w; x++)\n"
+        "\t\t\t\trowOr |= arow[x];\n"
+        "\t\t\trowInk[y] = (uint8_t)(rowOr != 0);\n"
+        "\t\t\tif(rowOr)\n"
+        "\t\t\t{\n"
+        "\t\t\t\tif(y < minY)\n"
+        "\t\t\t\t\tminY = y;\n"
+        "\t\t\t\tmaxY = y;\n"
+        "\t\t\t}\n"
         "\t\t}\n"
-        "\t\trowInk[y] = (uint8_t)(rowOr != 0);\n"
-        "\t\tif(rowOr)\n"
-        "\t\t{\n"
-        "\t\t\tif(y < minY)\n"
-        "\t\t\t\tminY = y;\n"
-        "\t\t\tmaxY = y;\n"
-        "\t\t}\n"
+        "\t}\n"
+        "\telse\n"
+        "\t{\n"
+        "\t\tmemset(alphaBuf, 0xff, needAlpha);\n"
+        "\t\tmemset(rowInk, 1, needInk);\n"
+        "\t\tminY = 0;\n"
+        "\t\tmaxY = h - 1;\n"
         "\t}\n"
         "\tif(!BmpMgr_Create(o->gfx.bmpMgr, dstNo, w + 16, h + 16, PM_GRAY8) ||\n"
         "\t   !BmpMgr_GetInfo(o->gfx.bmpMgr, &dst, dstNo) || !dst.pixels)\n"
@@ -670,7 +719,7 @@ def patch_ops_gfx2_c(root: Path) -> None:
         "\twin = 2 * radius + 1;\n"
         "\toutW = w + 2 * radius;\n"
         "\tneedPad = (size_t)w + (size_t)(4 * radius + 2);\n"
-        "\tneedScratch = (size_t)(win + 2) * (size_t)outW * sizeof(uint16_t);\n"
+        "\tneedScratch = (size_t)(win + 2) * (size_t)outW * sizeof(uint32_t);\n"
         "\tif(o->perf.dilatePadCap < needPad)\n"
         "\t{\n"
         "\t\tBGI_Free(o->perf.dilatePad);\n"
@@ -680,19 +729,19 @@ def patch_ops_gfx2_c(root: Path) -> None:
         "\tif(o->perf.dilateScratchCap < needScratch)\n"
         "\t{\n"
         "\t\tBGI_Free(o->perf.dilateScratch);\n"
-        "\t\to->perf.dilateScratch = (uint16_t*)BGI_Alloc(needScratch);\n"
+        "\t\to->perf.dilateScratch = (uint32_t*)BGI_Alloc(needScratch);\n"
         "\t\to->perf.dilateScratchCap = o->perf.dilateScratch ? needScratch : 0;\n"
         "\t}\n"
         "\tpadRow = o->perf.dilatePad;\n"
-        "\tscratch16 = o->perf.dilateScratch;\n"
-        "\tif(!padRow || !scratch16)\n"
+        "\tscratch32 = o->perf.dilateScratch;\n"
+        "\tif(!padRow || !scratch32)\n"
         "\t{\n"
         "\t\tmemset(dst.pixels, 0, (size_t)dst.pitch * (size_t)dst.h);\n"
         "\t\treturn 0;\n"
         "\t}\n"
         "\tmemset(padRow, 0, (size_t)(2 * radius));\n"
         "\tmemset(padRow + 2 * radius + w, 0, (size_t)(2 * radius + 2));\n"
-        "\tmemset(scratch16, 0, needScratch);\n"
+        "\tmemset(scratch32, 0, needScratch);\n"
         "\t/* Clear only top & bottom margin strips outside active rows [dstY0 .. dstY1] */\n"
         "\tdstY0 = (minY - radius) + 8;\n"
         "\tdstY1 = (maxY + radius) + 8;\n"
@@ -702,41 +751,42 @@ def patch_ops_gfx2_c(root: Path) -> None:
         "\t\tmemset(dst.pixels, 0, (size_t)dstY0 * (size_t)dst.pitch);\n"
         "\tif(dstY1 + 1 < dst.h)\n"
         "\t\tmemset(dst.pixels + (size_t)(dstY1 + 1) * (size_t)dst.pitch, 0, (size_t)(dst.h - 1 - dstY1) * (size_t)dst.pitch);\n"
-        "\tring = scratch16;\n"
-        "\tcurRow = scratch16 + (size_t)win * (size_t)outW;\n"
+        "\tring = scratch32;\n"
+        "\tcurRow = scratch32 + (size_t)win * (size_t)outW;\n"
         "\tcolAcc = curRow + (size_t)outW;\n"
         "\tslot = 0;\n"
         "\tfor(uy = minY - radius; uy <= maxY + radius; uy++)\n"
         "\t{\n"
         "\t\tint syIn = uy + radius;\n"
-        "\t\tuint16_t* slotRow = ring + (size_t)slot * (size_t)outW;\n"
+        "\t\tuint32_t* slotRow = ring + (size_t)slot * (size_t)outW;\n"
         "\t\tuint8_t* rowBase = dst.pixels + (size_t)(uy + 8) * (size_t)dst.pitch;\n"
         "\t\tuint8_t* drow = rowBase + (size_t)leftMargin;\n"
-        "\t\tmemset(rowBase, 0, (size_t)leftMargin);\n"
+        "\t\tif(leftMargin > 0)\n"
+        "\t\t\tmemset(rowBase, 0, (size_t)leftMargin);\n"
         "\t\tif(rightStart < dst.pitch)\n"
         "\t\t\tmemset(rowBase + rightStart, 0, (size_t)(dst.pitch - rightStart));\n"
         "\t\tif(syIn >= minY && syIn <= maxY && rowInk[syIn])\n"
         "\t\t{\n"
-        "\t\t\tuint16_t acc = 0;\n"
+        "\t\t\tuint32_t acc = 0;\n"
         "\t\t\tmemcpy(padRow + 2 * radius, alphaBuf + (size_t)syIn * (size_t)w, (size_t)w);\n"
         "\t\t\tfor(k = 0; k < win; k++)\n"
-        "\t\t\t\tacc = (uint16_t)(acc + padRow[k]);\n"
+        "\t\t\t\tacc += padRow[k];\n"
         "\t\t\tfor(x = 0; x < outW; x++)\n"
         "\t\t\t{\n"
         "\t\t\t\tcurRow[x] = acc;\n"
-        "\t\t\t\tacc = (uint16_t)(acc + padRow[x + win] - padRow[x]);\n"
+        "\t\t\t\tacc = acc + padRow[x + win] - padRow[x];\n"
         "\t\t\t}\n"
         "\t\t}\n"
         "\t\telse\n"
         "\t\t{\n"
-        "\t\t\tmemset(curRow, 0, (size_t)outW * sizeof(uint16_t));\n"
+        "\t\t\tmemset(curRow, 0, (size_t)outW * sizeof(uint32_t));\n"
         "\t\t}\n"
         "\t\tfor(x = 0; x < outW; x++)\n"
         "\t\t{\n"
-        "\t\t\tuint16_t v = (uint16_t)(colAcc[x] + curRow[x] - slotRow[x]);\n"
+        "\t\t\tuint32_t v = colAcc[x] + curRow[x] - slotRow[x];\n"
         "\t\t\tcolAcc[x] = v;\n"
         "\t\t\tslotRow[x] = curRow[x];\n"
-        "\t\t\tdrow[x] = (uint8_t)(v > 255 ? 255 : (int)v);\n"
+        "\t\t\tdrow[x] = (uint8_t)(v > 255u ? 255u : v);\n"
         "\t\t}\n"
         "\t\tif(uy >= minY && uy <= maxY && rowInk[uy])\n"
         "\t\t{\n"
@@ -2216,7 +2266,7 @@ def patch_v15_loader_and_codecs(root: Path) -> None:
             "\t\tsize_t dilateAlphaCap;\n"
             "\t\tuint8_t* dilatePad;\n"
             "\t\tsize_t dilatePadCap;\n"
-            "\t\tuint16_t* dilateScratch;\n"
+            "\t\tuint32_t* dilateScratch;\n"
             "\t\tsize_t dilateScratchCap;\n"
             "\t\tuint8_t* dilateRowInk;\n"
             "\t\tsize_t dilateRowInkCap;\n"
@@ -4573,63 +4623,373 @@ def patch_movie_diagnostics(root: Path) -> None:
 
 
 def patch_invalid_bitmap_guard(root: Path) -> None:
-    """V33: Guard 'One of the specified bitmaps' (e.g. SubaHibi bsctrl._bp opcode $905C
-    passing [3585, -1]) so an invalid/sentinel -1 bitmap logs a warning and returns 0
-    instead of terminating the game with a fatal Error!! dialog."""
-    src_dir = root / "src"
-    if not src_dir.exists():
-        return
-    hits = 0
-    for cfile in sorted(src_dir.rglob("*.c")):
-        txt = cfile.read_text(encoding="utf-8", errors="ignore")
-        if "One of the specified bitmaps" not in txt:
-            continue
-        if "openbgi-gfx: ignoring invalid bitmap" in txt:
-            continue
-        rel = cfile.relative_to(root).as_posix()
-        print(f"patch_invalid_bitmap_guard: found in {rel}")
+    """V34: Fix MSG_BMP2_INVALID / MSG_BMP_INVALID / MSG_BAD_BITMAP sprite crashes
+    (e.g. SubaHibi bsctrl._bp $905C passing [3587, -1] / [3585, -1]):
+    1. In src/gfx/sprite.c & src/gfx/mgr/sprites.c: when a sprite setter (90 56,
+       90 57, 90 58, 90 59, 90 5C, 90 5D) references an empty bitmap slot,
+       cleanly transition the sprite into the requested mode with a 0x0 empty
+       footprint (or degrade an invalid secondary crossfade bmp2 to single-bitmap
+       mode) and resort in the compositor so subsequent 91 38 ObjGetParam,
+       90 20 / 90 28 tweens, and 91 55 mask links remain valid without ghosting.
+    2. In src/vm/ops_gfx0.c: match the actual MSG_BMP2_INVALID / MSG_BMP_INVALID /
+       MSG_BAD_BITMAP identifiers (defined in msg.h) on sprite setters, guard
+       bmp == -1 against CheckBitmapNo, and log a throttled diagnostic instead
+       of raising a fatal ScriptError modal dialog.
+    3. In src/fs/loadfile.c: log any ArcReadDecoded failure so corrupt/truncated
+       archive assets are immediately visible in openbgi_crashlog.txt."""
 
-        lines = txt.splitlines()
-        for idx, ln in enumerate(lines):
-            if "One of the specified bitmaps" in ln:
-                lo = max(0, idx - 20)
-                hi = min(len(lines), idx + 15)
-                print(f"=== {rel}:{lo+1}-{hi} ===")
-                print("\n".join(lines[lo:hi]))
-                print(f"=== end {rel} ===")
-
-        if "#include <stdio.h>" not in txt:
-            txt = "#include <stdio.h>\n" + txt
-
-        def _repl_stmt(m: re.Match) -> str:
-            nonlocal hits
-            pos = m.start()
-            fn_start = txt.rfind("\nstatic ", 0, pos)
-            if fn_start < 0:
-                fn_start = max(0, pos - 2000)
-            fn_end = txt.find("\n}\n", pos)
-            if fn_end < 0:
-                fn_end = min(len(txt), pos + 2000)
-            fn_body = txt[fn_start:fn_end]
-            push_stmt = "Thread_Push(t, 0); " if "Thread_Push(" in fn_body else ""
-            hits += 1
-            return (
-                '{ fprintf(stderr, "openbgi-gfx: ignoring invalid bitmap error (non-fatal)\\n"); '
-                'fflush(stderr); ' + push_stmt + 'return 0; }'
-            )
-
-        # Match either `return Func(... "One of the specified bitmaps" ...);`
-        # OR `Func(... "One of the specified bitmaps" ...);` optionally followed by `return ...;`
-        pat = re.compile(
-            r"(?:\breturn\s+(?!if\b|while\b|for\b)[A-Za-z_][A-Za-z0-9_]*\s*\([^;{}()]*One of the specified bitmaps[^;{}()]*\)\s*;"
-            r"|\b(?!if\b|while\b|for\b|return\b)[A-Za-z_][A-Za-z0-9_]*\s*\([^;{}()]*One of the specified bitmaps[^;{}()]*\)\s*;(?:\s*return\s+[^;{}]+;)?)",
-            flags=re.DOTALL,
+    # 1. src/gfx/sprite.c: clean mode initialization on unallocated sprite bitmap slots
+    sp_p = root / "src/gfx/sprite.c"
+    sp_s = sp_p.read_text(encoding="utf-8")
+    if "/* V34 graceful empty-slot Sprite_SetProjected */" not in sp_s:
+        old_plain = (
+            "int Sprite_SetPlain(OpenBGI_t* o, Sprite_t* s, int bmp)\n"
+            "{\n"
+            "\tBmp_t b;\n"
+            "\tif(!SpGetInfo(o, &b, bmp))\n"
+            "\t\treturn (int)0x80000001;"
         )
-        new_txt, n = pat.subn(_repl_stmt, txt)
-        if n > 0:
-            cfile.write_text(new_txt, encoding="utf-8")
-            print(f"patch_invalid_bitmap_guard: patched {n} site(s) in {rel}")
-    print(f"patch_invalid_bitmap_guard: total patched={hits}")
+        new_plain = (
+            "int Sprite_SetPlain(OpenBGI_t* o, Sprite_t* s, int bmp)\n"
+            "{\n"
+            "\tBmp_t b;\n"
+            "\tif(!SpGetInfo(o, &b, bmp))\n"
+            "\t{\n"
+            "\t\tSprite_DropCaches(s);\n"
+            "\t\ts->mode = 0;\n"
+            "\t\ts->bmp1 = -1;\n"
+            "\t\ts->gen1 = -1;\n"
+            "\t\ts->levelRoute = -1;\n"
+            "\t\ts->obj.vt->setSize(o, &s->obj, 0, 0);\n"
+            "\t\treturn (int)0x80000001;\n"
+            "\t}"
+        )
+        if old_plain not in sp_s:
+            raise RuntimeError("Sprite_SetPlain head not found in sprite.c")
+        sp_s = sp_s.replace(old_plain, new_plain, 1)
+
+        old_xform = (
+            "\tint32_t ox16 = (int32_t)((uint32_t)ox << 16), oy16 = (int32_t)((uint32_t)oy << 16);\n"
+            "\tif(!SpGetInfo(o, &b, bmp))\n"
+            "\t\treturn (int)0x80000001;"
+        )
+        new_xform = (
+            "\tint32_t ox16 = (int32_t)((uint32_t)ox << 16), oy16 = (int32_t)((uint32_t)oy << 16);\n"
+            "\tif(!SpGetInfo(o, &b, bmp))\n"
+            "\t{\n"
+            "\t\tSprite_DropCaches(s);\n"
+            "\t\ts->mode = 2;\n"
+            "\t\ts->zoomX = s->zoomY = 0x10000;\n"
+            "\t\ts->bmp1 = -1;\n"
+            "\t\ts->gen1 = -1;\n"
+            "\t\ts->sy = sy;\n"
+            "\t\ts->sx = sx;\n"
+            "\t\ts->angle = angle;\n"
+            "\t\ts->curOx = ox16;\n"
+            "\t\ts->curOy = oy16;\n"
+            "\t\ts->curSy = sy;\n"
+            "\t\ts->curSx = sx;\n"
+            "\t\ts->curAngle = angle;\n"
+            "\t\ts->smooth = smooth;\n"
+            "\t\ts->anchorX = 0;\n"
+            "\t\ts->anchorY = 0;\n"
+            "\t\ts->outH = 0;\n"
+            "\t\ts->outW = 0;\n"
+            "\t\ts->levelRoute = -1;\n"
+            "\t\ts->ox = ox16;\n"
+            "\t\ts->oy = oy16;\n"
+            "\t\ts->obj.vt->setSize(o, &s->obj, 0, 0);\n"
+            "\t\treturn (int)0x80000001;\n"
+            "\t}"
+        )
+        if old_xform not in sp_s:
+            raise RuntimeError("Sprite_SetTransform head not found in sprite.c")
+        sp_s = sp_s.replace(old_xform, new_xform, 1)
+
+        old_blend = (
+            "int Sprite_SetBlend(OpenBGI_t* o, Sprite_t* s, int bmp1, int bmp2, int mixRatio, int levelRoute)\n"
+            "{\n"
+            "\tBmp_t a, b;\n"
+            "\tif(!SpGetInfo(o, &a, bmp1))\n"
+            "\t\treturn (int)0x80000001;\n"
+            "\tif(!SpGetInfo(o, &b, bmp2))\n"
+            "\t\treturn (int)0x80000002;"
+        )
+        new_blend = (
+            "int Sprite_SetBlend(OpenBGI_t* o, Sprite_t* s, int bmp1, int bmp2, int mixRatio, int levelRoute)\n"
+            "{\n"
+            "\tBmp_t a, b;\n"
+            "\tif(!SpGetInfo(o, &a, bmp1))\n"
+            "\t{\n"
+            "\t\tif(SpGetInfo(o, &b, bmp2))\n"
+            "\t\t{\n"
+            "\t\t\tSprite_SetPlain(o, s, bmp2);\n"
+            "\t\t\treturn 0;\n"
+            "\t\t}\n"
+            "\t\tSprite_DropCaches(s);\n"
+            "\t\ts->mode = 0;\n"
+            "\t\ts->bmp1 = -1;\n"
+            "\t\ts->gen1 = -1;\n"
+            "\t\ts->levelRoute = -1;\n"
+            "\t\ts->obj.vt->setSize(o, &s->obj, 0, 0);\n"
+            "\t\treturn (int)0x80000001;\n"
+            "\t}\n"
+            "\tif(!SpGetInfo(o, &b, bmp2))\n"
+            "\t{\n"
+            "\t\tSprite_SetPlain(o, s, bmp1);\n"
+            "\t\treturn 0;\n"
+            "\t}"
+        )
+        if old_blend not in sp_s:
+            raise RuntimeError("Sprite_SetBlend head not found in sprite.c")
+        sp_s = sp_s.replace(old_blend, new_blend, 1)
+
+        old_proj = (
+            "\tint32_t ox16 = (int32_t)((uint32_t)ox << 16), oy16 = (int32_t)((uint32_t)oy << 16);\n"
+            "\tif(!SpGetInfo(o, &a, bmp1))\n"
+            "\t\treturn (int)0x80000001;\n"
+            "\tif(hasB)\n"
+            "\t{\n"
+            "\t\tif(!SpGetInfo(o, &b, bmp2))\n"
+            "\t\t\treturn (int)0x80000002;\n"
+            "\t\tif(a.w != b.w || a.h != b.h || a.mode != b.mode)\n"
+            "\t\t\treturn (int)0x80000003;\n"
+            "\t}"
+        )
+        new_proj = (
+            "\t/* V34 graceful empty-slot Sprite_SetProjected */\n"
+            "\tint32_t ox16 = (int32_t)((uint32_t)ox << 16), oy16 = (int32_t)((uint32_t)oy << 16);\n"
+            "\tif(!SpGetInfo(o, &a, bmp1))\n"
+            "\t{\n"
+            "\t\tint32_t fpEmpty[4], scaleEmpty;\n"
+            "\t\tDispObj_EffFixedPos(o, &s->obj, fpEmpty);\n"
+            "\t\tProjectScale(&scaleEmpty, fpEmpty[2], s->obj.noPerspective ? 0 : projDist);\n"
+            "\t\tSprite_DropCaches(s);\n"
+            "\t\ts->mode = 5;\n"
+            "\t\ts->zoomX = s->zoomY = 0x10000;\n"
+            "\t\ts->bmp1 = -1;\n"
+            "\t\ts->bmp2 = -1;\n"
+            "\t\ts->gen1 = -1;\n"
+            "\t\ts->gen2 = 0;\n"
+            "\t\ts->mixRatio = 0;\n"
+            "\t\ts->levelRoute = -1;\n"
+            "\t\ts->angle = angle;\n"
+            "\t\ts->sx = s->sy = scaleEmpty;\n"
+            "\t\ts->smooth = smooth;\n"
+            "\t\ts->projDist = projDist;\n"
+            "\t\ts->projPos = projPos;\n"
+            "\t\ts->curAngle = angle;\n"
+            "\t\ts->curOx = ox16;\n"
+            "\t\ts->curOy = oy16;\n"
+            "\t\ts->curSx = s->curSy = scaleEmpty;\n"
+            "\t\ts->outW = 0;\n"
+            "\t\ts->outH = 0;\n"
+            "\t\ts->anchorX = 0;\n"
+            "\t\ts->anchorY = 0;\n"
+            "\t\ts->ox = ox16;\n"
+            "\t\ts->oy = oy16;\n"
+            "\t\tSprite_ProjectPosition(o, s);\n"
+            "\t\ts->obj.vt->setSize(o, &s->obj, 0, 0);\n"
+            "\t\treturn (int)0x80000001;\n"
+            "\t}\n"
+            "\tif(hasB)\n"
+            "\t{\n"
+            "\t\tif(!SpGetInfo(o, &b, bmp2))\n"
+            "\t\t{\n"
+            "\t\t\thasB = 0;\n"
+            "\t\t\tbmp2 = -1;\n"
+            "\t\t}\n"
+            "\t\telse if(a.w != b.w || a.h != b.h || a.mode != b.mode)\n"
+            "\t\t\treturn (int)0x80000003;\n"
+            "\t}"
+        )
+        if old_proj not in sp_s:
+            raise RuntimeError("Sprite_SetProjected head not found in sprite.c")
+        sp_s = sp_s.replace(old_proj, new_proj, 1)
+        sp_p.write_text(sp_s, encoding="utf-8")
+
+    # 2. src/gfx/mgr/sprites.c: keep compositor sort order valid when Sprite_Set* sets an empty sprite
+    mgr_p = root / "src/gfx/mgr/sprites.c"
+    mgr_s = mgr_p.read_text(encoding="utf-8")
+    if "/* V34 resort empty sprite */" not in mgr_s:
+        old_ms = (
+            "\tif(r == 0)\n"
+            "\t\treturn SpriteSetDone(o, g, obj);\n"
+            "\tif(r == 0x80000001u || r == 0x80000002u)\n"
+            "\t\treturn 1;"
+        )
+        new_ms = (
+            "\tif(r == 0)\n"
+            "\t\treturn SpriteSetDone(o, g, obj);\n"
+            "\tif(r == 0x80000001u || r == 0x80000002u)\n"
+            "\t{\n"
+            "\t\t/* V34 resort empty sprite */\n"
+            "\t\tCompositor_Resort(o, g->comp, obj);\n"
+            "\t\treturn 1;\n"
+            "\t}"
+        )
+        if mgr_s.count(old_ms) < 2:
+            raise RuntimeError("Expected Gfx_SpriteSetBlend & Gfx_SpriteSetProjected blocks in sprites.c")
+        mgr_s = mgr_s.replace(old_ms, new_ms)
+
+        old_ms1 = (
+            "\tr = (uint32_t)Sprite_SetTransformEx(o, (Sprite_t*)obj, x, y, bmp, ox, oy, angle, sx, sy, smooth, effect, level, prio);\n"
+            "\tif(r == 0)\n"
+            "\t\treturn SpriteSetDone(o, g, obj);\n"
+            "\tif(r == 0x80000001u)\n"
+            "\t\treturn 1;"
+        )
+        new_ms1 = (
+            "\tr = (uint32_t)Sprite_SetTransformEx(o, (Sprite_t*)obj, x, y, bmp, ox, oy, angle, sx, sy, smooth, effect, level, prio);\n"
+            "\tif(r == 0)\n"
+            "\t\treturn SpriteSetDone(o, g, obj);\n"
+            "\tif(r == 0x80000001u)\n"
+            "\t{\n"
+            "\t\tCompositor_Resort(o, g->comp, obj);\n"
+            "\t\treturn 1;\n"
+            "\t}"
+        )
+        if old_ms1 not in mgr_s:
+            raise RuntimeError("Gfx_SpriteSetTransform block not found in sprites.c")
+        mgr_s = mgr_s.replace(old_ms1, new_ms1, 1)
+        mgr_p.write_text(mgr_s, encoding="utf-8")
+
+    # 3. src/vm/ops_gfx0.c: replace fatal MSG_BMP2_INVALID / sprite MSG_BMP_INVALID / MSG_BAD_BITMAP with throttled warnings
+    g0_p = root / "src/vm/ops_gfx0.c"
+    g0_s = g0_p.read_text(encoding="utf-8")
+    if "Gfx0_WarnInvalidBmp(" not in g0_s:
+        if "#include <stdio.h>" not in g0_s:
+            g0_s = "#include <stdio.h>\n" + g0_s
+
+        helper_target = "// -------------------------------------------------------------------------\n// 90 50 .. 90 5C : sprites"
+        helper_repl = (
+            "static void Gfx0_WarnInvalidBmp(const char* opName, int b1, int b2)\n"
+            "{\n"
+            "\tstatic int s_warnCount = 0;\n"
+            "\tif(s_warnCount < 64)\n"
+            "\t{\n"
+            "\t\ts_warnCount++;\n"
+            "\t\tfprintf(stderr, \"openbgi-gfx: %s ignoring unallocated bitmap [%d, %d] (warn %d/64)\\n\", opName, b1, b2, s_warnCount);\n"
+            "\t\tfflush(stderr);\n"
+            "\t}\n"
+            "}\n\n"
+            + helper_target
+        )
+        if helper_target not in g0_s:
+            raise RuntimeError("Sprite section header not found in ops_gfx0.c")
+        g0_s = g0_s.replace(helper_target, helper_repl, 1)
+
+        replacements = [
+            (
+                "\tCheckEffectMode(o, effect, t);\n"
+                "\tCheckBitmapNo(o, bmp, t);\n"
+                "\tswitch(GfxCall_SpriteSet(o, h, x, y, bmp, (int)effect, (int)level, (int)prio))\n"
+                "\t{\n"
+                "\t\tcase 1: GFX_ERROR(o, t, MSG_BMP_INVALID, bmp); break;",
+                "\tCheckEffectMode(o, effect, t);\n"
+                "\tif(bmp != -1)\n"
+                "\t\tCheckBitmapNo(o, bmp, t);\n"
+                "\tswitch(GfxCall_SpriteSet(o, h, x, y, bmp, (int)effect, (int)level, (int)prio))\n"
+                "\t{\n"
+                "\t\tcase 1: Gfx0_WarnInvalidBmp(\"90 56 SpriteSet\", bmp, -1); break;",
+            ),
+            (
+                "\tCheckBitmapNo(o, bmp, t);\n"
+                "\tswitch(GfxCall_SpriteChangeBitmap(o, h, bmp))\n"
+                "\t{\n"
+                "\t\tcase 1: GFX_ERROR(o, t, MSG_BMP_INVALID, bmp); break;",
+                "\tif(bmp != -1)\n"
+                "\t\tCheckBitmapNo(o, bmp, t);\n"
+                "\tswitch(GfxCall_SpriteChangeBitmap(o, h, bmp))\n"
+                "\t{\n"
+                "\t\tcase 1: Gfx0_WarnInvalidBmp(\"90 57 SpriteChangeBitmap\", bmp, -1); break;",
+            ),
+            (
+                "\tCheckBitmapNo(o, bmp1, t);\n"
+                "\tCheckBitmapNo(o, bmp2, t);\n"
+                "\tCheckMixRatio(o, mixRatio, t);\n"
+                "\tCheckTransparency(o, level, t);\n"
+                "\tCheckPriority(o, prio, t);\n"
+                "\tswitch(GfxCall_SpriteSetBlend(o, h, x, y, bmp1, bmp2, (int)mixRatio, (int)level, (int)prio, levelRoute))\n"
+                "\t{\n"
+                "\t\tcase 1: GFX_ERROR(o, t, MSG_BMP2_INVALID, bmp1, bmp2); break;",
+                "\tif(bmp1 != -1)\n"
+                "\t\tCheckBitmapNo(o, bmp1, t);\n"
+                "\tif(bmp2 != -1)\n"
+                "\t\tCheckBitmapNo(o, bmp2, t);\n"
+                "\tCheckMixRatio(o, mixRatio, t);\n"
+                "\tCheckTransparency(o, level, t);\n"
+                "\tCheckPriority(o, prio, t);\n"
+                "\tswitch(GfxCall_SpriteSetBlend(o, h, x, y, bmp1, bmp2, (int)mixRatio, (int)level, (int)prio, levelRoute))\n"
+                "\t{\n"
+                "\t\tcase 1: Gfx0_WarnInvalidBmp(\"90 58 SpriteSetBlend\", bmp1, bmp2); break;",
+            ),
+            (
+                "\tswitch(GfxCall_SpriteSetTransform(o, h, x, y, bmp, ox, oy, angle, sx, sy, smooth, (int)effect, (int)level, (int)prio))\n"
+                "\t{\n"
+                "\t\tcase 1: GFX_ERROR(o, t, MSG_BAD_BITMAP, bmp); break;",
+                "\tswitch(GfxCall_SpriteSetTransform(o, h, x, y, bmp, ox, oy, angle, sx, sy, smooth, (int)effect, (int)level, (int)prio))\n"
+                "\t{\n"
+                "\t\tcase 1: Gfx0_WarnInvalidBmp(\"90 59 SpriteSetTransform\", bmp, -1); break;",
+            ),
+            (
+                "\tswitch(GfxCall_SpriteSetWipe(o, h, x, y, bmp, gray, wipeMode, (int)progress, (int)effect, (int)level, (int)prio))\n"
+                "\t{\n"
+                "\t\tcase 1: GFX_ERROR(o, t, MSG_BMP2_INVALID, bmp, gray); break;",
+                "\tswitch(GfxCall_SpriteSetWipe(o, h, x, y, bmp, gray, wipeMode, (int)progress, (int)effect, (int)level, (int)prio))\n"
+                "\t{\n"
+                "\t\tcase 1: Gfx0_WarnInvalidBmp(\"90 5A SpriteSetWipe\", bmp, gray); break;",
+            ),
+            (
+                "\tCheckBitmapNo(o, bmp1, t);\n"
+                "\tCheckMixRatio(o, mixRatio, t);\n"
+                "\tCheckEffectMode(o, effect, t);\n"
+                "\tCheckAlpha(o, level, t);\n"
+                "\tCheckPriority(o, prio, t);\n"
+                "\tswitch(GfxCall_SpriteSetProjected(o, h, fx, fy, fz, bmp1, bmp2, (int)mixRatio, levelRoute, ox, oy, angle, projDist,\n"
+                "\t\tprojPos, smooth, (int)effect, (int)level, (int)prio))\n"
+                "\t{\n"
+                "\t\tcase 1: GFX_ERROR(o, t, MSG_BMP2_INVALID, bmp1, bmp2); break;",
+                "\tif(bmp1 != -1)\n"
+                "\t\tCheckBitmapNo(o, bmp1, t);\n"
+                "\tCheckMixRatio(o, mixRatio, t);\n"
+                "\tCheckEffectMode(o, effect, t);\n"
+                "\tCheckAlpha(o, level, t);\n"
+                "\tCheckPriority(o, prio, t);\n"
+                "\tswitch(GfxCall_SpriteSetProjected(o, h, fx, fy, fz, bmp1, bmp2, (int)mixRatio, levelRoute, ox, oy, angle, projDist,\n"
+                "\t\tprojPos, smooth, (int)effect, (int)level, (int)prio))\n"
+                "\t{\n"
+                "\t\tcase 1: Gfx0_WarnInvalidBmp(\"90 5C/5D SpriteSetProjected\", bmp1, bmp2); break;",
+            ),
+        ]
+        patched_sites = 0
+        for old_blk, new_blk in replacements:
+            cnt = g0_s.count(old_blk)
+            if cnt == 0:
+                raise RuntimeError(f"Sprite block not found in ops_gfx0.c: {old_blk.splitlines()[0]}")
+            g0_s = g0_s.replace(old_blk, new_blk)
+            patched_sites += cnt
+        g0_p.write_text(g0_s, encoding="utf-8")
+        print(f"patch_invalid_bitmap_guard: patched {patched_sites} sprite setter sites in src/vm/ops_gfx0.c")
+
+    # 4. src/fs/loadfile.c: log decode / limit errors in ArcReadDecoded for crashlog visibility
+    lf_p = root / "src/fs/loadfile.c"
+    lf_s = lf_p.read_text(encoding="utf-8")
+    if "openbgi-load: ArcReadDecoded failed" not in lf_s:
+        if "#include <stdio.h>" not in lf_s:
+            lf_s = "#include <stdio.h>\n" + lf_s
+        old_ret = "\treturn r == 0 ? out : kCodes[r];\n}"
+        new_ret = (
+            "\tif(r == 5 || r == 6)\n"
+            "\t{\n"
+            "\t\tfprintf(stderr, \"openbgi-load: ArcReadDecoded failed (r=%d, size=%u) for '%s' in '%s'\\n\", r, (unsigned)n, name ? name : \"?\", path ? path : \"?\");\n"
+            "\t\tfflush(stderr);\n"
+            "\t}\n"
+            "\treturn r == 0 ? out : kCodes[r];\n}"
+        )
+        if old_ret not in lf_s:
+            raise RuntimeError("ArcReadDecoded return tail not found in loadfile.c")
+        lf_p.write_text(lf_s.replace(old_ret, new_ret, 1), encoding="utf-8")
 
 
 def main() -> None:
@@ -4662,7 +5022,7 @@ def main() -> None:
     generate_ffmovie_glue(root)
     patch_movie_diagnostics(root)
     patch_invalid_bitmap_guard(root)
-    print(f"Patched OpenBGI 1.644 + Switch V15 ultra-performance optimizations in {root}")
+    print(f"Patched OpenBGI 1.644 + Switch V34 fixes & ultra-performance optimizations in {root}")
 
 
 if __name__ == "__main__":
