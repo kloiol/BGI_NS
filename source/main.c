@@ -20,6 +20,12 @@
 #include "host_log.h"
 #include "host_menu.h"
 #include "host_settings.h"
+#if defined(__has_include)
+#  if __has_include("host_ffmovie_glue.h")
+#    include "host_ffmovie_glue.h"
+#    define HAVE_HOST_FFMOVIE_GLUE 1
+#  endif
+#endif
 
 #define FALLBACK_BASE_DIR "sdmc:/switch/openbgi"
 #define SCREEN_W 1280
@@ -833,6 +839,9 @@ static int run_game_session(SDL_Renderer *ren,
     bgi_host.caps = 0;
     bgi_host.files = &files_tbl;
     bgi_host.machine = &machine_tbl;
+#ifdef HAVE_HOST_FFMOVIE_GLUE
+    host_attach_ffmovie(&bgi_host);
+#endif
 
     host_log_printf("Game session: OpenBGI_New (header API=0x%08x, lib API=0x%08x)...",
                     (unsigned)OPENBGI_API_VERSION, (unsigned)OpenBGI_ApiVersion());

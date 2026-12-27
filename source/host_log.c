@@ -164,7 +164,7 @@ void host_log_init(const char *nro_dir) {
         strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_now);
     }
 
-    host_log_printf("=== OpenBGI Switch V28 session start (%s) ===", tbuf);
+    host_log_printf("=== OpenBGI Switch V29 session start (%s) ===", tbuf);
     host_log_printf("Log path: %s", log_path);
 }
 
