@@ -45,16 +45,24 @@ jobs:
       - name: Patch OpenBGI with 1.644 profile and Switch P0-P2 optimizations
         run: python3 scripts/patch_openbgi_1644.py external/openbgi
 
-      - name: Ensure Switch portlibs (SDL2, FreeType, libvorbis/libogg)
+      - name: Ensure Switch portlibs (SDL2, FreeType, libvorbis/libogg, FFmpeg)
         run: |
           source /opt/devkitpro/switchvars.sh
+          NEED_PKGS=""
           if ! aarch64-none-elf-pkg-config --exists vorbisfile 2>/dev/null; then
-            (dkp-pacman -Sy --noconfirm --needed switch-libvorbis switch-libogg || \
-             pacman -Sy --noconfirm --needed switch-libvorbis switch-libogg || true)
+            NEED_PKGS="${NEED_PKGS} switch-libvorbis switch-libogg"
+          fi
+          if ! aarch64-none-elf-pkg-config --exists libavformat libavcodec libswscale libswresample libavutil 2>/dev/null; then
+            NEED_PKGS="${NEED_PKGS} switch-ffmpeg"
+          fi
+          if [ -n "${NEED_PKGS}" ]; then
+            (dkp-pacman -Sy --noconfirm --needed ${NEED_PKGS} || \
+             pacman -Sy --noconfirm --needed ${NEED_PKGS} || true)
           fi
           echo "SDL2:       $(aarch64-none-elf-pkg-config --modversion sdl2)"
           echo "FreeType:   $(aarch64-none-elf-pkg-config --modversion freetype2)"
           echo "VorbisFile: $(aarch64-none-elf-pkg-config --modversion vorbisfile 2>/dev/null || echo 'fallback to -O3 stb_vorbis')"
+          echo "FFmpeg:     $(aarch64-none-elf-pkg-config --modversion libavcodec 2>/dev/null || echo 'not installed (movies disabled)')"
 
       - name: Cross-compile libopenbgi-arm64.a
         run: |
@@ -64,12 +72,24 @@ jobs:
           else
             VORBIS_BACKEND="stb"
           fi
+          if aarch64-none-elf-pkg-config --exists libavformat libavcodec libswscale libswresample libavutil 2>/dev/null; then
+            if grep -qE 'ifeq \(\$\(MOVIES\),system\)' external/openbgi/Makefile; then
+              MOVIES_BACKEND="system"
+            elif grep -qE 'ifeq \(\$\(MOVIES\),auto\)|MOVIES[[:space:]]*\?=[[:space:]]*auto' external/openbgi/Makefile; then
+              MOVIES_BACKEND="auto"
+            else
+              MOVIES_BACKEND="ffmpeg"
+            fi
+          else
+            MOVIES_BACKEND="none"
+          fi
           echo "Using OpenBGI Vorbis backend: ${VORBIS_BACKEND}"
+          echo "Using OpenBGI Movies backend: ${MOVIES_BACKEND}"
           make -C external/openbgi -j"$(nproc)" \
             PLATFORM=posix ARCH=arm64 CROSS=aarch64-none-elf- \
             PKG_CONFIG=aarch64-none-elf-pkg-config PKG_STATIC=--static \
-            VORBIS="${VORBIS_BACKEND}" MOVIES=none LAUNCHER=0 TOOLS=0 GL=0 ICON= \
-            OPT="-O3 -Wno-maybe-uninitialized -fomit-frame-pointer -ftree-vectorize -ffunction-sections -fdata-sections -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE" \
+            VORBIS="${VORBIS_BACKEND}" MOVIES="${MOVIES_BACKEND}" LAUNCHER=0 TOOLS=0 GL=0 ICON= \
+            OPT="-O3 -Wno-maybe-uninitialized -Wno-deprecated-declarations -fomit-frame-pointer -ftree-vectorize -ffunction-sections -fdata-sections -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE" \
             bin/linux/libopenbgi-arm64.a
 
       - name: Build Switch .nro
@@ -86,7 +106,7 @@ jobs:
       - name: Upload .nro artifact
         uses: actions/upload-artifact@v4
         with:
-          name: openbgi-switch-V23-nro
+          name: openbgi-switch-V25-nro
           path: dist/switch/openbgi/*.nro
           if-no-files-found: error
 
@@ -98,7 +118,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           else
             APP_VER="$(awk -F':=' '/^APP_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Makefile)"
-            APP_VER="${APP_VER:-0.23.0}"
+            APP_VER="${APP_VER:-0.25.0}"
             TAG="v${APP_VER}-run${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
