@@ -17,7 +17,7 @@ DATA        := data
 
 APP_TITLE   := OpenBGI Switch
 APP_AUTHOR  := OpenBGI Switch Contributors
-APP_VERSION := 0.24.0
+APP_VERSION := 0.25.0
 
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
@@ -26,6 +26,8 @@ SDL2_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl2)
 SDL2_LIBS   := $(shell $(PKG_CONFIG) --static --libs sdl2)
 FT_LIBS     := $(shell $(PKG_CONFIG) --static --libs freetype2)
 VORBIS_LIBS := $(shell $(PKG_CONFIG) --exists vorbisfile 2>/dev/null && $(PKG_CONFIG) --static --libs vorbisfile)
+FFMPEG_PKGS := libavformat libavcodec libswscale libswresample libavutil
+FFMPEG_LIBS := $(shell $(PKG_CONFIG) --exists $(FFMPEG_PKGS) 2>/dev/null && $(PKG_CONFIG) --static --libs $(FFMPEG_PKGS))
 
 OPENBGI_LIB := $(TOPDIR)/external/openbgi/bin/linux/libopenbgi-arm64.a
 
@@ -43,7 +45,7 @@ CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
 LDFLAGS  := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
-LIBS := $(OPENBGI_LIB) $(VORBIS_LIBS) $(FT_LIBS) $(SDL2_LIBS) -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm
+LIBS := $(OPENBGI_LIB) $(FFMPEG_LIBS) $(VORBIS_LIBS) $(FT_LIBS) $(SDL2_LIBS) -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm
 
 LIBDIRS := $(PORTLIBS) $(LIBNX)
 
