@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <switch.h>
 #include <SDL2/SDL.h>
@@ -25,7 +26,8 @@
 #define SCREEN_H 720
 #define BLUR_W 160
 #define BLUR_H 90
-#define BLUR_BG_HEIGHT_PCT 68 /* Sample upper 68% scene background; exclude bottom VN text box */
+#define CURSOR_SENTINEL_HIDE   (-30001)
+#define CURSOR_SENTINEL_UNHIDE (-30002)
 #define PERF_HISTORY 120
 #define MAX_ACCUM_DIRTY 32
 
@@ -504,7 +506,10 @@ static void update_pad_state(SwitchHost *host, uint64_t now_ms) {
 
     if (st.dpad != 0 || abs(st.leftX) > 6000 || abs(st.leftY) > 6000) {
         host->last_cursor_activity_ms = now_ms;
-        host->cursor_hidden = 0;
+        if (host->cursor_hidden) {
+            host->cursor_hidden = 0;
+            OpenBGI_PointerPlace(host->engine, CURSOR_SENTINEL_UNHIDE, CURSOR_SENTINEL_UNHIDE);
+        }
     }
 
     if (!host->pad_sent_once || memcmp(&st, &host->pad_state, sizeof(st)) != 0) {
@@ -673,10 +678,8 @@ static void perf_draw_overlay(SDL_Renderer *ren, const PerfTracker *pt) {
 static void downsample_frame_to_blur_src(const OpenBGI_Frame_t *frame, uint32_t *out_argb) {
     if (!frame || !frame->pixels || frame->width <= 0 || frame->height <= 0 || !out_argb) return;
     const uint8_t *base = (const uint8_t *)frame->pixels;
-    int bg_h = (frame->height * BLUR_BG_HEIGHT_PCT) / 100;
-    if (bg_h < 1) bg_h = frame->height;
     for (int y = 0; y < BLUR_H; ++y) {
-        int sy = (y * bg_h) / BLUR_H;
+        int sy = (y * frame->height) / BLUR_H;
         const uint8_t *srow = base + (size_t)sy * (size_t)frame->pitch;
         uint32_t *drow = out_argb + (size_t)y * (size_t)BLUR_W;
         if (frame->bpp == 16) {
@@ -699,13 +702,9 @@ static void downsample_frame_to_blur_src(const OpenBGI_Frame_t *frame, uint32_t 
     }
 }
 
-/* Zero-CPU GPU multi-pass bilinear pyramid blur using render-target textures.
- * Samples only the upper background region (excluding the bottom VN text box)
- * so dialogue text and UI never bleed into the blurred 4:3 pillarbox sidebars. */
+/* Zero-CPU GPU multi-pass bilinear pyramid blur using render-target textures */
 static void gpu_blur_update(SDL_Renderer *ren,
                             SDL_Texture *fb_tex,
-                            int fb_w,
-                            int fb_h,
                             SDL_Texture *rt_a,
                             SDL_Texture *rt_b,
                             int blur_strength) {
@@ -713,15 +712,12 @@ static void gpu_blur_update(SDL_Renderer *ren,
     int down_div = 2 + (blur_strength / 3); /* 2..7 -> tiny bilinear pyramid */
     int mid_w = clampi(BLUR_W / down_div, 16, BLUR_W);
     int mid_h = clampi(BLUR_H / down_div, 10, BLUR_H);
-    int bg_h = (fb_h * BLUR_BG_HEIGHT_PCT) / 100;
-    if (bg_h < 1) bg_h = fb_h;
-    SDL_Rect bg_src = { 0, 0, fb_w, bg_h };
     SDL_Rect full_a = { 0, 0, BLUR_W, BLUR_H };
     SDL_Rect sub_b = { 0, 0, mid_w, mid_h };
 
     SDL_SetRenderTarget(ren, rt_a);
     SDL_RenderSetLogicalSize(ren, 0, 0);
-    SDL_RenderCopy(ren, fb_tex, &bg_src, &full_a);
+    SDL_RenderCopy(ren, fb_tex, NULL, &full_a);
 
     for (int i = 0; i < passes; ++i) {
         SDL_SetRenderTarget(ren, rt_b);
@@ -758,7 +754,10 @@ static void poll_host_events(SwitchHost *host, const SDL_Rect *game_dst, uint64_
                    host->pic_w > 0 && host->pic_h > 0 &&
                    game_dst->w > 0 && game_dst->h > 0) {
             host->last_cursor_activity_ms = now_ms;
-            host->cursor_hidden = 0;
+            if (host->cursor_hidden) {
+                host->cursor_hidden = 0;
+                OpenBGI_PointerPlace(host->engine, CURSOR_SENTINEL_UNHIDE, CURSOR_SENTINEL_UNHIDE);
+            }
             int phase = (ev.type == SDL_FINGERDOWN)
                             ? OPENBGI_TOUCH_DOWN
                             : (ev.type == SDL_FINGERMOTION ? OPENBGI_TOUCH_MOVE
@@ -932,6 +931,7 @@ static int run_game_session(SDL_Renderer *ren,
 
         bool running = true;
         uint64_t frame_num = 0;
+        int last_expose = -999;
         while (appletMainLoop() && running) {
             int64_t pass_start_ns = 0;
             host_perf_ns(NULL, &pass_start_ns);
@@ -955,7 +955,7 @@ static int run_game_session(SDL_Renderer *ren,
 
             if (!host->cursor_hidden &&
                 (now_ms - host->last_cursor_activity_ms) >= (uint64_t)settings->cursor_hide_ms) {
-                OpenBGI_PointerPlace(host->engine, -100, -100);
+                OpenBGI_PointerPlace(host->engine, CURSOR_SENTINEL_HIDE, CURSOR_SENTINEL_HIDE);
                 host->cursor_hidden = 1;
             }
 
@@ -979,7 +979,8 @@ static int run_game_session(SDL_Renderer *ren,
                 }
 
                 rf = OpenBGI_RunFrame(host->engine, frame);
-                if (frame_num < 5 || rf != OPENBGI_RUNNING) {
+                if (frame_num < 5 || rf != OPENBGI_RUNNING || frame->expose != last_expose) {
+                    last_expose = frame->expose;
                     host_log_printf(
                         "Frame %llu: rc=%d pixels=%p %dx%d bpp=%d pitch=%d changes=%d expose=%d presented=%d idleMs=%d",
                         (unsigned long long)frame_num, rf, (const void *)frame->pixels,
@@ -996,11 +997,10 @@ static int run_game_session(SDL_Renderer *ren,
                 } else if (frame->changes > 0 && dirty_count >= 0) {
                     int edge_l = frame->width / 5;
                     int edge_r = frame->width - edge_l;
-                    int bg_h = (frame->height * BLUR_BG_HEIGHT_PCT) / 100;
                     for (int i = 0; i < frame->changes; ++i) {
                         OpenBGI_Rect_t cr = frame->change[i];
                         if (cr.w <= 0 || cr.h <= 0) continue;
-                        if (cr.y < bg_h && (cr.x < edge_l || (cr.x + cr.w) > edge_r)) edge_dirty = 1;
+                        if (cr.x < edge_l || (cr.x + cr.w) > edge_r) edge_dirty = 1;
                         if (dirty_count < MAX_ACCUM_DIRTY) {
                             dirty_rects[dirty_count].x = cr.x;
                             dirty_rects[dirty_count].y = cr.y;
@@ -1121,7 +1121,7 @@ static int run_game_session(SDL_Renderer *ren,
                 if (has_sidebars && settings->sidebar_mode == SIDEBAR_MODE_BLUR &&
                     fb_tex && (edge_dirty || blur_force_refresh)) {
                     if (gpu_blur_ok) {
-                        gpu_blur_update(ren, fb_tex, frame->width, frame->height, blur_rt_a, blur_rt_b, settings->blur_strength);
+                        gpu_blur_update(ren, fb_tex, blur_rt_a, blur_rt_b, settings->blur_strength);
                         blur_has_data = 1;
                         blur_force_refresh = 0;
                     } else if (blur_cpu_tex) {
@@ -1198,8 +1198,12 @@ int main(int argc, char **argv) {
     char nro_dir[512];
     host_log_resolve_nro_dir((argc > 0 && argv) ? argv[0] : NULL,
                              FALLBACK_BASE_DIR, nro_dir, sizeof(nro_dir));
+    (void)chdir(nro_dir);
     host_log_init(nro_dir);
-    host_log_printf("argv[0] = '%s'", (argc > 0 && argv && argv[0]) ? argv[0] : "(null)");
+    char cwd_buf[512];
+    cwd_buf[0] = '\0';
+    (void)getcwd(cwd_buf, sizeof(cwd_buf));
+    host_log_printf("argc=%d argv[0]='%s' cwd='%s'", argc, (argc > 0 && argv && argv[0]) ? argv[0] : "(null)", cwd_buf);
     host_log_printf("Resolved NRO dir = '%s'", nro_dir);
 
     AppletType at = appletGetAppletType();
