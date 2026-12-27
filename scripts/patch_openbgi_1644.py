@@ -1201,7 +1201,7 @@ def patch_sound_streaming(root: Path) -> None:
             "\tuint32_t i;\n"
             "\tfor(i = 0; i < samples; i++)\n"
             "\t{\n"
-            "\t\tint v = BGI_Ftol((double)p[i] * s->gain);\n"
+            "\t\tint32_t v = BGI_Ftol((double)p[i] * s->gain);\n"
             "\t\tif(v < -0x8000)\n"
             "\t\t\tv = -0x8000;\n"
             "\t\telse if(v > 0x7fff)\n"
