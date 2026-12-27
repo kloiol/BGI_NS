@@ -30,8 +30,8 @@
 #define FALLBACK_BASE_DIR "sdmc:/switch/openbgi"
 #define SCREEN_W 1280
 #define SCREEN_H 720
-#define BLUR_W 160
-#define BLUR_H 90
+#define BLUR_W 320
+#define BLUR_H 180
 #define CURSOR_SENTINEL_HIDE   (-30001)
 #define CURSOR_SENTINEL_UNHIDE (-30002)
 #define PERF_HISTORY 120
@@ -708,30 +708,57 @@ static void downsample_frame_to_blur_src(const OpenBGI_Frame_t *frame, uint32_t 
     }
 }
 
-/* Zero-CPU GPU multi-pass bilinear pyramid blur using render-target textures */
+/* Zero-CPU GPU multi-pass 5-tap Kawase/Gaussian blur at full BLUR_W x BLUR_H (320x180).
+ * Avoids tiny-pyramid downsampling (which causes blocky pixelation) and converges to a
+ * smooth, creamy Gaussian blur across the sidebars. */
 static void gpu_blur_update(SDL_Renderer *ren,
                             SDL_Texture *fb_tex,
                             SDL_Texture *rt_a,
                             SDL_Texture *rt_b,
                             int blur_strength) {
-    int passes = clampi((blur_strength + 3) / 4, 1, 4);
-    int down_div = 2 + (blur_strength / 3); /* 2..7 -> tiny bilinear pyramid */
-    int mid_w = clampi(BLUR_W / down_div, 16, BLUR_W);
-    int mid_h = clampi(BLUR_H / down_div, 10, BLUR_H);
-    SDL_Rect full_a = { 0, 0, BLUR_W, BLUR_H };
-    SDL_Rect sub_b = { 0, 0, mid_w, mid_h };
+    int passes = clampi(2 + (blur_strength / 3), 2, 6);
+    float base_step = 0.65f + (float)blur_strength * 0.22f;
+    SDL_FRect full = { 0.0f, 0.0f, (float)BLUR_W, (float)BLUR_H };
 
     SDL_SetRenderTarget(ren, rt_a);
     SDL_RenderSetLogicalSize(ren, 0, 0);
-    SDL_RenderCopy(ren, fb_tex, NULL, &full_a);
+    SDL_SetTextureBlendMode(fb_tex, SDL_BLENDMODE_NONE);
+    SDL_SetTextureAlphaMod(fb_tex, 255);
+    SDL_RenderCopyF(ren, fb_tex, NULL, &full);
+
+    static const Uint8 tap_alpha[4] = { 128, 85, 64, 51 };
+    static const float dir_x[4] = { -1.0f,  1.0f, -1.0f,  1.0f };
+    static const float dir_y[4] = { -1.0f, -1.0f,  1.0f,  1.0f };
 
     for (int i = 0; i < passes; ++i) {
-        SDL_SetRenderTarget(ren, rt_b);
-        SDL_RenderCopy(ren, rt_a, &full_a, &sub_b);
-        SDL_SetRenderTarget(ren, rt_a);
-        SDL_RenderCopy(ren, rt_b, &sub_b, &full_a);
+        float d = base_step * (1.0f + (float)i * 0.85f);
+        SDL_Texture *src = (i & 1) ? rt_b : rt_a;
+        SDL_Texture *dst = (i & 1) ? rt_a : rt_b;
+
+        SDL_SetRenderTarget(ren, dst);
+        SDL_SetTextureBlendMode(src, SDL_BLENDMODE_NONE);
+        SDL_SetTextureAlphaMod(src, 255);
+        SDL_RenderCopyF(ren, src, NULL, &full);
+
+        SDL_SetTextureBlendMode(src, SDL_BLENDMODE_BLEND);
+        for (int t = 0; t < 4; ++t) {
+            SDL_FRect shifted = { dir_x[t] * d, dir_y[t] * d, (float)BLUR_W, (float)BLUR_H };
+            SDL_SetTextureAlphaMod(src, tap_alpha[t]);
+            SDL_RenderCopyF(ren, src, NULL, &shifted);
+        }
     }
 
+    if (passes & 1) {
+        SDL_SetRenderTarget(ren, rt_a);
+        SDL_SetTextureBlendMode(rt_b, SDL_BLENDMODE_NONE);
+        SDL_SetTextureAlphaMod(rt_b, 255);
+        SDL_RenderCopyF(ren, rt_b, NULL, &full);
+    }
+
+    SDL_SetTextureBlendMode(rt_a, SDL_BLENDMODE_NONE);
+    SDL_SetTextureAlphaMod(rt_a, 255);
+    SDL_SetTextureBlendMode(rt_b, SDL_BLENDMODE_NONE);
+    SDL_SetTextureAlphaMod(rt_b, 255);
     SDL_SetRenderTarget(ren, NULL);
     SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
 }
