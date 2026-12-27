@@ -22,3 +22,9 @@ Native Nintendo Switch (`.nro`) host wired directly to [Cytlan/openbgi](https://
 - **`L + R + Minus`:** Open live in-game **Settings** overlay (FPS HUD, cursor auto-hide, sidebar color/GPU blur)
 - **`L + R + Plus`:** Cleanly close game and return to launcher menu
 - **Launcher Menu:** `A` Play, `Minus` / `ZL` Shiori, `Y` Engine profile, `L`/`R` Settings, `X` Refresh, `B`/`Plus` Exit
+
+## Tested and (?)works
+
+- **SubaHibi
+- **H2O
+- ** Sakura no Uta (2015)
