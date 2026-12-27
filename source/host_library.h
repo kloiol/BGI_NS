@@ -24,8 +24,9 @@ typedef struct LibraryEntry {
     char last_played[24];
     char vndb_id[24];         /* e.g. "v3144" */
     char vndb_title[256];
+    char vndb_alttitle[256];  /* original Japanese title from VNDB */
     int vndb_length_min;      /* average length in minutes, 0 if unknown */
-    int vndb_rating_x10;      /* e.g. 87 => 8.7, 0 if unknown */
+    int vndb_rating_x100;     /* e.g. 867 => 8.67/10, 0 if unknown */
     int user_status;          /* LibraryStatus */
     char walkthrough_url[384];
 } LibraryEntry;
