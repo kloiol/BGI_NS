@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -292,69 +293,191 @@ static int host_cpu_count(void *user) {
     return 3;
 }
 
-#define AUDIO_CHUNK_FRAMES  1024
-#define AUDIO_TARGET_FRAMES 5120 /* ~116 ms at 44100 Hz */
+/* =========================================================================
+ * Direct libnx Hardware Audio Output (audout, native 48000 Hz Stereo S16)
+ * Bypasses switch-sdl2 2.28.5 audio driver stalls and runs 100% on the
+ * main thread (zero data races with OpenBGI's single-threaded core).
+ * ========================================================================= */
+#define AUDOUT_NUM_BUFS     6
+#define AUDOUT_BUF_FRAMES   1024  /* 21.33 ms per buffer at 48000 Hz */
+#define AUDOUT_BUF_BYTES    (AUDOUT_BUF_FRAMES * 2 * (int)sizeof(int16_t)) /* 4096 bytes (page-aligned) */
+#define AUDOUT_SRC_CAP      1536
 
-typedef struct AudioQueueDiag {
+typedef struct SwitchAudout {
+    int active;
+    int paused;
+    u32 out_rate;
+    uint32_t step;
+    AudioOutBuffer bufs[AUDOUT_NUM_BUFS];
+    void *raw_mem[AUDOUT_NUM_BUFS];
+    int16_t src_buf[AUDOUT_SRC_CAP * 2];
+    int src_count;
+    uint32_t frac_pos;
     uint32_t pushes;
     uint32_t silent_streak;
     int seen_nonzero;
     int reported_drop;
     uint32_t heartbeats;
-} AudioQueueDiag;
+} SwitchAudout;
 
-static void pump_sdl_audio(OpenBGI_t *engine, SDL_AudioDeviceID dev, AudioQueueDiag *diag) {
-    if (!engine || dev == 0) return;
-    const Uint32 chunk_bytes = (Uint32)(AUDIO_CHUNK_FRAMES * 2 * (int)sizeof(int16_t));
-    const Uint32 target_bytes = (Uint32)(AUDIO_TARGET_FRAMES * 2 * (int)sizeof(int16_t));
-    int16_t pcm[AUDIO_CHUNK_FRAMES * 2];
+static int switch_audout_init(SwitchAudout *ao) {
+    memset(ao, 0, sizeof(*ao));
+    Result rc = audoutInitialize();
+    if (R_FAILED(rc)) {
+        host_log_printf("audoutInitialize FAILED: 0x%x", (unsigned)rc);
+        return 0;
+    }
+    rc = audoutStartAudioOut();
+    if (R_FAILED(rc)) {
+        host_log_printf("audoutStartAudioOut FAILED: 0x%x", (unsigned)rc);
+        audoutExit();
+        return 0;
+    }
+    ao->out_rate = audoutGetSampleRate();
+    if (ao->out_rate == 0) ao->out_rate = 48000u;
+    ao->step = (uint32_t)(((uint64_t)OPENBGI_AUDIO_RATE << 16) / (uint64_t)ao->out_rate);
 
-    for (int iter = 0; iter < 6; ++iter) {
-        Uint32 queued = SDL_GetQueuedAudioSize(dev);
-        if (queued >= target_bytes) break;
+    for (int i = 0; i < AUDOUT_NUM_BUFS; ++i) {
+        ao->raw_mem[i] = memalign(0x1000, AUDOUT_BUF_BYTES);
+        if (!ao->raw_mem[i]) {
+            host_log_printf("audout memalign failed on buf %d", i);
+            for (int j = 0; j < i; ++j) {
+                free(ao->raw_mem[j]);
+                ao->raw_mem[j] = NULL;
+            }
+            audoutStopAudioOut();
+            audoutExit();
+            return 0;
+        }
+        memset(ao->raw_mem[i], 0, AUDOUT_BUF_BYTES);
+        ao->bufs[i].next = NULL;
+        ao->bufs[i].buffer = ao->raw_mem[i];
+        ao->bufs[i].buffer_size = AUDOUT_BUF_BYTES;
+        ao->bufs[i].data_size = AUDOUT_BUF_BYTES;
+        ao->bufs[i].data_offset = 0;
+        rc = audoutAppendAudioOutBuffer(&ao->bufs[i]);
+        if (R_FAILED(rc)) {
+            host_log_printf("audoutAppendAudioOutBuffer(%d) FAILED: 0x%x", i, (unsigned)rc);
+        }
+    }
+    ao->active = 1;
+    host_log_printf("libnx audout started: rate=%u ch=%u fmt=%d bufs=%dx%d",
+                    (unsigned)ao->out_rate, (unsigned)audoutGetChannelCount(),
+                    (int)audoutGetPcmFormat(), AUDOUT_NUM_BUFS, AUDOUT_BUF_FRAMES);
+    return 1;
+}
 
-        OpenBGI_AudioRead(engine, pcm, AUDIO_CHUNK_FRAMES);
-        if (SDL_QueueAudio(dev, pcm, chunk_bytes) != 0) {
-            if (diag && diag->heartbeats < 30u) {
-                diag->heartbeats++;
-                host_log_printf("Audio: SDL_QueueAudio failed: %s", SDL_GetError());
+static void switch_audout_fill_buffer(SwitchAudout *ao, OpenBGI_t *engine, int16_t *dst) {
+    if (!engine || ao->paused) {
+        memset(dst, 0, AUDOUT_BUF_BYTES);
+        return;
+    }
+    if (ao->out_rate == (u32)OPENBGI_AUDIO_RATE) {
+        OpenBGI_AudioRead(engine, dst, AUDOUT_BUF_FRAMES);
+        return;
+    }
+    for (int i = 0; i < AUDOUT_BUF_FRAMES; ++i) {
+        int idx = (int)(ao->frac_pos >> 16);
+        if (idx + 2 > ao->src_count) {
+            if (idx > 0 && idx < ao->src_count) {
+                int rem = ao->src_count - idx;
+                memmove(ao->src_buf, ao->src_buf + idx * 2, (size_t)rem * 2 * sizeof(int16_t));
+                ao->src_count = rem;
+                ao->frac_pos -= ((uint32_t)idx << 16);
+            } else if (idx >= ao->src_count) {
+                ao->src_count = 0;
+                ao->frac_pos &= 0xFFFFu;
+            }
+            int want = AUDOUT_SRC_CAP - ao->src_count;
+            if (want > 1024) want = 1024;
+            if (want > 0) {
+                OpenBGI_AudioRead(engine, ao->src_buf + ao->src_count * 2, want);
+                ao->src_count += want;
+            }
+            idx = (int)(ao->frac_pos >> 16);
+        }
+        int32_t frac = (int32_t)(ao->frac_pos & 0xFFFFu);
+        int32_t l0 = ao->src_buf[idx * 2];
+        int32_t r0 = ao->src_buf[idx * 2 + 1];
+        int32_t l1 = ao->src_buf[(idx + 1) * 2];
+        int32_t r1 = ao->src_buf[(idx + 1) * 2 + 1];
+        dst[i * 2]     = (int16_t)(l0 + (((l1 - l0) * frac) >> 16));
+        dst[i * 2 + 1] = (int16_t)(r0 + (((r1 - r0) * frac) >> 16));
+        ao->frac_pos += ao->step;
+    }
+}
+
+static void switch_audout_pump(SwitchAudout *ao, OpenBGI_t *engine) {
+    if (!ao || !ao->active) return;
+
+    for (int iter = 0; iter < AUDOUT_NUM_BUFS; ++iter) {
+        AudioOutBuffer *released = NULL;
+        u32 count = 0;
+        Result rc = audoutGetReleasedAudioOutBuffer(&released, &count);
+        if (R_FAILED(rc)) {
+            if (ao->heartbeats < 30u) {
+                ao->heartbeats++;
+                host_log_printf("audoutGetReleasedAudioOutBuffer FAILED: 0x%x", (unsigned)rc);
+            }
+            break;
+        }
+        if (count == 0 || !released) break;
+
+        int16_t *pcm = (int16_t *)released->buffer;
+        switch_audout_fill_buffer(ao, engine, pcm);
+        released->data_size = AUDOUT_BUF_BYTES;
+        released->data_offset = 0;
+
+        rc = audoutAppendAudioOutBuffer(released);
+        if (R_FAILED(rc)) {
+            if (ao->heartbeats < 30u) {
+                ao->heartbeats++;
+                host_log_printf("audoutAppendAudioOutBuffer FAILED: 0x%x", (unsigned)rc);
             }
             break;
         }
 
-        if (diag) {
-            diag->pushes++;
-            int peak = 0;
-            for (int i = 0; i < AUDIO_CHUNK_FRAMES * 2; ++i) {
-                int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
-                if (v > peak) peak = v;
+        ao->pushes++;
+        int peak = 0;
+        for (int i = 0; i < AUDOUT_BUF_FRAMES * 2; ++i) {
+            int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+            if (v > peak) peak = v;
+        }
+        if (peak > 0) {
+            if (!ao->seen_nonzero) {
+                ao->seen_nonzero = 1;
+                host_log_printf("Audio(audout): first non-zero PCM on buf #%u (peak=%d)",
+                                (unsigned)ao->pushes, peak);
+            } else if (ao->reported_drop) {
+                ao->reported_drop = 0;
+                host_log_printf("Audio(audout): PCM resumed on buf #%u (peak=%d)",
+                                (unsigned)ao->pushes, peak);
             }
-            if (peak > 0) {
-                if (!diag->seen_nonzero) {
-                    diag->seen_nonzero = 1;
-                    host_log_printf("Audio: first non-zero PCM on push #%u (peak=%d, queued=%u)",
-                                    (unsigned)diag->pushes, peak, (unsigned)(queued + chunk_bytes));
-                } else if (diag->reported_drop) {
-                    diag->reported_drop = 0;
-                    host_log_printf("Audio: PCM resumed on push #%u (peak=%d, queued=%u)",
-                                    (unsigned)diag->pushes, peak, (unsigned)(queued + chunk_bytes));
-                }
-                diag->silent_streak = 0;
-            } else {
-                diag->silent_streak++;
-                if (diag->seen_nonzero && !diag->reported_drop && diag->silent_streak >= 45u) {
-                    diag->reported_drop = 1;
-                    host_log_printf("Audio: PCM dropped to silence for >1s at push #%u (queued=%u)",
-                                    (unsigned)diag->pushes, (unsigned)(queued + chunk_bytes));
-                }
-            }
-            if ((diag->pushes % 120u) == 0u && diag->heartbeats < 30u) {
-                diag->heartbeats++;
-                host_log_printf("Audio: push #%u peak=%d queued=%u bytes",
-                                (unsigned)diag->pushes, peak, (unsigned)(queued + chunk_bytes));
+            ao->silent_streak = 0;
+        } else {
+            ao->silent_streak++;
+            if (ao->seen_nonzero && !ao->reported_drop && ao->silent_streak >= 50u) {
+                ao->reported_drop = 1;
+                host_log_printf("Audio(audout): PCM dropped to silence for >1s at buf #%u",
+                                (unsigned)ao->pushes);
             }
         }
+        if ((ao->pushes % 120u) == 0u && ao->heartbeats < 30u) {
+            ao->heartbeats++;
+            host_log_printf("Audio(audout): buf #%u peak=%d", (unsigned)ao->pushes, peak);
+        }
     }
+}
+
+static void switch_audout_shutdown(SwitchAudout *ao) {
+    if (!ao || !ao->active) return;
+    audoutStopAudioOut();
+    audoutExit();
+    for (int i = 0; i < AUDOUT_NUM_BUFS; ++i) {
+        free(ao->raw_mem[i]);
+        ao->raw_mem[i] = NULL;
+    }
+    ao->active = 0;
 }
 
 static void open_first_pad(SDL_GameController **pad_io, SDL_JoystickID *pad_id_io) {
@@ -764,24 +887,8 @@ static int run_game_session(SDL_Renderer *ren,
         "{\"defaults\":{\"pad\":{\"east\":\"confirm\",\"south\":\"cancel\"}}}");
     host_log_printf("OpenBGI_InputSettings returned %d", set_ok);
 
-    SDL_AudioSpec want;
-    SDL_zero(want);
-    want.freq = OPENBGI_AUDIO_RATE;
-    want.format = AUDIO_S16SYS;
-    want.channels = 2;
-    want.samples = AUDIO_CHUNK_FRAMES;
-    want.callback = NULL; /* Push mode via SDL_QueueAudio on main thread (zero races with OpenBGI core) */
-    want.userdata = NULL;
-    AudioQueueDiag audio_diag;
-    memset(&audio_diag, 0, sizeof(audio_diag));
-    SDL_AudioSpec have;
-    SDL_zero(have);
-    SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-    const char *aud_drv = SDL_GetCurrentAudioDriver();
-    host_log_printf("SDL_OpenAudioDevice -> id=%u (drv='%s', err='%s', freq=%d ch=%d fmt=0x%x samples=%d)",
-                    (unsigned)audio_dev, aud_drv ? aud_drv : "none",
-                    audio_dev == 0 ? SDL_GetError() : "ok",
-                    have.freq, (int)have.channels, (unsigned)have.format, (int)have.samples);
+    SwitchAudout audout;
+    switch_audout_init(&audout);
 
     frame->size = (uint32_t)sizeof(*frame);
     req->size = (uint32_t)sizeof(*req);
@@ -843,10 +950,8 @@ static int run_game_session(SDL_Renderer *ren,
                  "FAILED TO START GAME (CODE %d) - CHECK OPENBGI_CRASHLOG.TXT.", start_rc);
         ok = 0;
     } else {
-        if (audio_dev != 0) {
+        if (audout.active) {
             OpenBGI_SetAudioLead(host->engine, 120);
-            SDL_ClearQueuedAudio(audio_dev);
-            SDL_PauseAudioDevice(audio_dev, 0);
         }
 
         bool running = true;
@@ -863,12 +968,12 @@ static int run_game_session(SDL_Renderer *ren,
 
             if (host->open_settings_req) {
                 host->open_settings_req = 0;
-                if (audio_dev != 0) SDL_PauseAudioDevice(audio_dev, 1);
+                audout.paused = 1;
                 host_settings_run_ui(ren, &host->pad, &host->pad_id, settings, nro_dir);
                 SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
                 blur_force_refresh = 1;
                 perf->last_ns = 0;
-                if (audio_dev != 0) SDL_PauseAudioDevice(audio_dev, 0);
+                audout.paused = 0;
                 continue;
             }
 
@@ -934,7 +1039,7 @@ static int run_game_session(SDL_Renderer *ren,
                 }
 
                 OpenBGI_RunAudio(host->engine);
-                pump_sdl_audio(host->engine, audio_dev, &audio_diag);
+                switch_audout_pump(&audout, host->engine);
 
                 if (frame->presented || frame->changes != 0 || frame->idleMs > 0) {
                     break;
@@ -1091,12 +1196,7 @@ static int run_game_session(SDL_Renderer *ren,
 
     host_log_printf("Game session teardown...");
     cpu_boost_reset(&boost_ctrl);
-    if (audio_dev != 0) {
-        SDL_PauseAudioDevice(audio_dev, 1);
-        SDL_ClearQueuedAudio(audio_dev);
-        SDL_CloseAudioDevice(audio_dev);
-        audio_dev = 0;
-    }
+    switch_audout_shutdown(&audout);
 
     int exit_code = OpenBGI_Stop(host->engine);
     host_log_printf("OpenBGI_Stop returned %d", exit_code);
@@ -1145,7 +1245,7 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
 
     host_log_printf("Step 1: SDL_Init...");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
         host_log_printf("ERROR: SDL_Init failed: %s", SDL_GetError());
         host_log_shutdown("sdl_init_failed");
         return 1;
