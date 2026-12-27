@@ -17,7 +17,8 @@ DATA        := data
 
 APP_TITLE   := OpenBGI Switch
 APP_AUTHOR  := OpenBGI Switch Contributors
-APP_VERSION := 0.38.0
+APP_VERSION := 0.39.0
+APP_ICON    := $(TOPDIR)/icon.jpg
 
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
@@ -54,6 +55,11 @@ ifneq ($(BUILD),$(notdir $(CURDIR)))
 
 export OUTPUT   := $(CURDIR)/$(TARGET)
 export TOPDIR   := $(CURDIR)
+export APP_TITLE
+export APP_AUTHOR
+export APP_VERSION
+export APP_ICON := $(CURDIR)/icon.jpg
+export NROFLAGS := --nacp=$(CURDIR)/$(TARGET).nacp --icon=$(CURDIR)/icon.jpg
 export VPATH    := $(CURDIR)/$(SOURCES)
 export DEPSDIR  := $(CURDIR)/$(BUILD)
 
@@ -85,7 +91,7 @@ DEPENDS := $(OFILES:.o=.d)
 
 all: $(OUTPUT).nro
 
-$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
+$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp $(APP_ICON)
 $(OUTPUT).elf: $(OFILES) $(OPENBGI_LIB)
 
 -include $(DEPENDS)
