@@ -52,7 +52,7 @@ typedef struct PerfTracker {
  * Persistent 3-Core libnx Hardware Thread Pool (Switch Cores 0, 1, and 2)
  * ========================================================================= */
 #define SWITCH_WORKER_THREADS 2
-#define SWITCH_WORKER_STACK_SZ (256 * 1024)
+#define SWITCH_WORKER_STACK_SZ (128 * 1024)
 
 typedef struct SwitchThreadPool {
     Thread threads[SWITCH_WORKER_THREADS];
@@ -1234,14 +1234,17 @@ int main(int argc, char **argv) {
 
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
 
+    host_log_flush();
     host_log_printf("Step 1: SDL_Init...");
+    host_log_flush();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
         host_log_printf("ERROR: SDL_Init failed: %s", SDL_GetError());
         host_log_shutdown("sdl_init_failed");
         return 1;
     }
 
-    host_log_printf("Step 2: SDL_CreateWindow & SDL_CreateRenderer...");
+    host_log_printf("Step 2: SDL_CreateWindow...");
+    host_log_flush();
     SDL_Window *win = SDL_CreateWindow(
         "OpenBGI Switch",
         SDL_WINDOWPOS_CENTERED,
@@ -1256,11 +1259,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    host_log_printf("Step 3: SDL_CreateRenderer...");
+    host_log_flush();
     SDL_Renderer *ren = SDL_CreateRenderer(
         win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE);
     if (!ren) {
+        host_log_printf("WARN: Accelerated+TargetTexture renderer failed (%s), retrying accelerated...", SDL_GetError());
         ren = SDL_CreateRenderer(
             win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    }
+    if (!ren) {
+        host_log_printf("WARN: Accelerated renderer failed (%s), falling back to software renderer...", SDL_GetError());
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
     }
     if (!ren) {
         host_log_printf("ERROR: SDL_CreateRenderer failed: %s", SDL_GetError());
@@ -1270,13 +1280,19 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    host_log_printf("Step 4: switch_pool_init...");
+    host_log_flush();
     SwitchThreadPool thread_pool;
     SwitchWorkerArg worker_args[SWITCH_WORKER_THREADS];
     switch_pool_init(&thread_pool, worker_args);
 
+    host_log_printf("Step 5: open_first_pad...");
+    host_log_flush();
     SDL_GameController *pad = NULL;
     SDL_JoystickID pad_id = -1;
     open_first_pad(&pad, &pad_id);
+    host_log_printf("Step 6: Entering main menu...");
+    host_log_flush();
 
     char status_banner[256];
     status_banner[0] = '\0';

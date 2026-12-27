@@ -4348,9 +4348,9 @@ def patch_cursor_hide_preserve_pos(root: Path) -> None:
 
 
 def generate_ffmovie_glue(root: Path) -> None:
-    """V29: Inspect external/openbgi/include/openbgi_ffmovie.h and include/openbgi.h,
-    then emit source/host_ffmovie_glue.h so source/main.c attaches OpenBGI's FFmpeg
-    movie decoder to OpenBGI_Host_t with exact upstream types and signatures."""
+    """V30: Inspect external/openbgi/include/openbgi_ffmovie.h and include/openbgi.h,
+    parse OpenBGI_Host_t and OpenBGI_MovieDecoder_t, and emit source/host_ffmovie_glue.h
+    wiring the 5 OpenBGI_FfMovie* callbacks cleanly into OpenBGI_Host_t."""
     ff_hdr = root / "include/openbgi_ffmovie.h"
     api_hdr = root / "include/openbgi.h"
     glue_out = root.parent.parent / "source/host_ffmovie_glue.h"
@@ -4358,84 +4358,148 @@ def generate_ffmovie_glue(root: Path) -> None:
         print("generate_ffmovie_glue: openbgi_ffmovie.h or openbgi.h not found")
         return
 
-    ff_txt = ff_hdr.read_text(encoding="utf-8", errors="ignore")
     api_txt = api_hdr.read_text(encoding="utf-8", errors="ignore")
-    print("=== openbgi_ffmovie.h ===")
-    print(ff_txt.strip())
-    print("=== end openbgi_ffmovie.h ===")
+    clean_api = re.sub(r"/\*.*?\*/", "", api_txt, flags=re.DOTALL)
+    clean_api = re.sub(r"//[^\n]*", "", clean_api)
 
-    # Find the media/movie table field in OpenBGI_Host_t
-    host_m = re.search(r"typedef\s+struct\s+[A-Za-z0-9_]*\s*\{([^}]*)\}\s*OpenBGI_Host_t\s*;", api_txt, flags=re.DOTALL)
+    # Extract OpenBGI_Host_t
+    host_m = re.search(
+        r"typedef\s+struct\s+[A-Za-z0-9_]*\s*\{([^}]*)\}\s*OpenBGI_Host_t\s*;",
+        clean_api,
+        flags=re.DOTALL,
+    )
     host_body = host_m.group(1) if host_m else ""
-    media_field = None
-    media_type = None
-    for fm in re.finditer(r"(?:const\s+)?(OpenBGI_[A-Za-z0-9_]+)\s*\*\s*([A-Za-z0-9_]+)\s*;", host_body):
-        tname, fname = fm.group(1), fm.group(2)
-        if any(k in tname.lower() or k in fname.lower() for k in ("media", "movie", "video")):
-            media_type, media_field = tname, fname
-            break
-    print(f"generate_ffmovie_glue: OpenBGI_Host_t media field={media_field} type={media_type}")
+    print("=== OpenBGI_Host_t ===")
+    print(host_body.strip())
+    print("=== end OpenBGI_Host_t ===")
 
-    # Strip comments from openbgi_ffmovie.h for signature matching
-    clean_ff = re.sub(r"/\*.*?\*/", "", ff_txt, flags=re.DOTALL)
-    clean_ff = re.sub(r"//[^\n]*", "", clean_ff)
+    # Find the exact OpenBGI_MovieDecoder_t* field in OpenBGI_Host_t (NOT OpenBGI_MoviePlayer_t*)
+    dec_field = None
+    for fm in re.finditer(
+        r"(?:const\s+)?OpenBGI_MovieDecoder_t\s*\*\s*([A-Za-z0-9_]+)\s*;",
+        host_body,
+    ):
+        dec_field = fm.group(1)
+        break
 
-    body_lines = []
-    # Pattern A: function returning const OpenBGI_Media_t* (or OpenBGI_Media_t*) taking (void)
-    m_ret = re.search(
-        r"(?:const\s+)?(OpenBGI_[A-Za-z0-9_]+)\s*\*\s*([A-Za-z0-9_]+)\s*\(\s*(?:void)?\s*\)\s*;",
-        clean_ff,
+    # Extract OpenBGI_MovieDecoder_t struct definition
+    dec_m = re.search(
+        r"typedef\s+struct\s+[A-Za-z0-9_]*\s*\{([^}]*)\}\s*OpenBGI_MovieDecoder_t\s*;",
+        clean_api,
+        flags=re.DOTALL,
     )
-    # Pattern B: function taking (OpenBGI_Media_t*)
-    m_fill = re.search(
-        r"(?:void|int)\s+([A-Za-z0-9_]+)\s*\(\s*(OpenBGI_[A-Za-z0-9_]+)\s*\*[^)]*\)\s*;",
-        clean_ff,
-    )
-    # Pattern C: function taking (OpenBGI_Host_t*)
-    m_host = re.search(
-        r"(?:void|int)\s+([A-Za-z0-9_]+)\s*\(\s*OpenBGI_Host_t\s*\*[^)]*\)\s*;",
-        clean_ff,
-    )
-    # Pattern D: extern const OpenBGI_Media_t <name>;
-    m_ext = re.search(
-        r"extern\s+(?:const\s+)?(OpenBGI_[A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\s*;",
-        clean_ff,
-    )
+    dec_body = dec_m.group(1) if dec_m else ""
+    print("=== OpenBGI_MovieDecoder_t ===")
+    print(dec_body.strip())
+    print("=== end OpenBGI_MovieDecoder_t ===")
 
-    if m_host:
-        fn = m_host.group(1)
-        body_lines.append(f"    (void){fn}(host);")
-        body_lines.append(f'    host_log_printf("FFmpeg movie decoder attached via {fn}(host)");')
-    elif m_ret and media_field:
-        fn = m_ret.group(2)
-        body_lines.append(f"    host->{media_field} = {fn}();")
-        body_lines.append(f'    host_log_printf("FFmpeg movie decoder attached via {fn}() -> host->{media_field}=%p", (const void *)host->{media_field});')
-    elif m_fill and media_field:
-        fn, tname = m_fill.group(1), m_fill.group(2)
-        body_lines.append(f"    static {tname} s_ffmovie_tbl;")
-        body_lines.append(f"    memset(&s_ffmovie_tbl, 0, sizeof(s_ffmovie_tbl));")
-        body_lines.append(f"    s_ffmovie_tbl.size = (uint32_t)sizeof(s_ffmovie_tbl);")
-        body_lines.append(f"    {fn}(&s_ffmovie_tbl);")
-        body_lines.append(f"    host->{media_field} = &s_ffmovie_tbl;")
-        body_lines.append(f'    host_log_printf("FFmpeg movie decoder attached via {fn}(&s_ffmovie_tbl) -> host->{media_field}");')
-    elif m_ext and media_field:
-        vname = m_ext.group(2)
-        body_lines.append(f"    host->{media_field} = &{vname};")
-        body_lines.append(f'    host_log_printf("FFmpeg movie decoder attached via &{vname} -> host->{media_field}");')
-    else:
-        body_lines.append("    (void)host;")
-        body_lines.append('    host_log_printf("WARNING: Could not auto-match openbgi_ffmovie.h signature");')
+    # Print OPENBGI_EXPOSE_* and OPENBGI_CAP_* constants for CI visibility
+    for kw in ("OPENBGI_EXPOSE_", "OPENBGI_CAP_"):
+        matches = re.findall(rf"{kw}[A-Za-z0-9_]+(?:\s*=\s*[^,\n\}}]+)?", clean_api)
+        if matches:
+            print(f"generate_ffmovie_glue: {kw}* => " + ", ".join(matches[:16]))
 
-    glue_code = (
-        "/* Auto-generated by scripts/patch_openbgi_1644.py from external/openbgi/include/openbgi_ffmovie.h */\n"
-        "#pragma once\n"
-        "#include \"openbgi_ffmovie.h\"\n\n"
-        "static inline void host_attach_ffmovie(OpenBGI_Host_t *host) {\n"
-        + "\n".join(body_lines)
-        + "\n}\n"
-    )
+    if not dec_field or not dec_body:
+        raise SystemExit(
+            f"ERROR: Could not locate OpenBGI_MovieDecoder_t (field={dec_field}, body_len={len(dec_body)}) in openbgi.h"
+        )
+
+    has_size = bool(re.search(r"\bsize\s*;", dec_body))
+    has_user = bool(re.search(r"void\s*\*\s*user\s*;", dec_body))
+
+    # Parse function-pointer fields inside OpenBGI_MovieDecoder_t
+    fp_map = {}
+    for fm in re.finditer(
+        r"([^;{}]+?)\(\s*\*\s*([A-Za-z0-9_]+)\s*\)\s*\(([^)]*)\)\s*;",
+        dec_body,
+        flags=re.DOTALL,
+    ):
+        ret_t = " ".join(fm.group(1).split())
+        fname = fm.group(2).strip()
+        params = " ".join(fm.group(3).split())
+        low = fname.lower()
+        if "OpenBGI_MovieFile_t" in params or "open" in low:
+            fp_map["open"] = fname
+        elif "uint8_t" in params or "take" in low:
+            fp_map["take"] = fname
+        elif "int16_t" in params or "sample" in low:
+            fp_map["samples"] = fname
+        elif "frame" in low or ("int32_t" in ret_t and "int" in params):
+            fp_map["frames"] = fname
+        elif "close" in low or (ret_t == "void" and "void" in params):
+            fp_map["close"] = fname
+
+    print(f"generate_ffmovie_glue: OpenBGI_Host_t->{dec_field}, has_size={has_size}, has_user={has_user}, callbacks={fp_map}")
+    missing = [k for k in ("open", "frames", "take", "samples", "close") if k not in fp_map]
+    if missing:
+        raise SystemExit(f"ERROR: Missing OpenBGI_MovieDecoder_t callbacks: {missing} (parsed={fp_map})")
+
+    assigns = []
+    if has_size:
+        assigns.append("    s_ffmovie_dec.size = (uint32_t)sizeof(s_ffmovie_dec);")
+    if has_user:
+        assigns.append("    s_ffmovie_dec.user = NULL;")
+    assigns.append(f"    s_ffmovie_dec.{fp_map['open']} = host_ffmovie_open;")
+    assigns.append(f"    s_ffmovie_dec.{fp_map['frames']} = host_ffmovie_frames;")
+    assigns.append(f"    s_ffmovie_dec.{fp_map['take']} = host_ffmovie_take;")
+    assigns.append(f"    s_ffmovie_dec.{fp_map['samples']} = host_ffmovie_samples;")
+    assigns.append(f"    s_ffmovie_dec.{fp_map['close']} = host_ffmovie_close;")
+    assigns.append(f"    host->{dec_field} = &s_ffmovie_dec;")
+
+    glue_code = f"""/* Auto-generated by scripts/patch_openbgi_1644.py (V30) from external/openbgi/include/openbgi_ffmovie.h */
+#pragma once
+#include <stdint.h>
+#include <string.h>
+#include "openbgi_ffmovie.h"
+
+static void *host_ffmovie_open(void *user, const OpenBGI_MovieFile_t *file, const char *path,
+                               int w, int h, int audio, OpenBGI_MovieInfo_t *info) {{
+    (void)user;
+    host_log_printf("FFmpeg movie open: path='%s' target=%dx%d audio=%d",
+                    path ? path : "(null)", w, h, audio);
+    void *m = OpenBGI_FfMovieOpen(file, w, h, audio, info);
+    host_log_printf("FFmpeg movie open -> %p", m);
+    return m;
+}}
+
+static int32_t host_ffmovie_frames(void *user, void *movie, int *ended) {{
+    (void)user;
+    return OpenBGI_FfMovieFrames(movie, ended);
+}}
+
+static int host_ffmovie_take(void *user, void *movie, int32_t index, uint8_t *out) {{
+    (void)user;
+    return OpenBGI_FfMovieTake(movie, index, out);
+}}
+
+static int host_ffmovie_samples(void *user, void *movie, int16_t *out, int frames, int *ended) {{
+    (void)user;
+    return OpenBGI_FfMovieSamples(movie, out, frames, ended);
+}}
+
+static void host_ffmovie_close(void *user, void *movie) {{
+    (void)user;
+    host_log_printf("FFmpeg movie close: %p", movie);
+    OpenBGI_FfMovieClose(movie);
+}}
+
+static inline void host_attach_ffmovie(OpenBGI_Host_t *host) {{
+    static OpenBGI_MovieDecoder_t s_ffmovie_dec;
+    memset(&s_ffmovie_dec, 0, sizeof(s_ffmovie_dec));
+{chr(10).join(assigns)}
+    const char *ver = OpenBGI_FfMovieVersion();
+    host_log_printf("FFmpeg movie decoder attached -> host->{dec_field} (ver=%s, asf=%d wmv3=%d wmav2=%d mpeg=%d mpeg1=%d h264=%d)",
+                    ver ? ver : "?",
+                    OpenBGI_FfMovieHas("asf"),
+                    OpenBGI_FfMovieHas("wmv3"),
+                    OpenBGI_FfMovieHas("wmav2"),
+                    OpenBGI_FfMovieHas("mpeg"),
+                    OpenBGI_FfMovieHas("mpeg1video"),
+                    OpenBGI_FfMovieHas("h264"));
+}}
+"""
     glue_out.write_text(glue_code, encoding="utf-8")
-    print(f"generate_ffmovie_glue: wrote {glue_out}")
+    print(f"generate_ffmovie_glue: wrote {glue_out} (wired OpenBGI_MovieDecoder_t -> host->{dec_field})")
 
 
 def patch_movie_diagnostics(root: Path) -> None:
