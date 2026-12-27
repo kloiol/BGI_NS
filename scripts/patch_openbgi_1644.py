@@ -4457,6 +4457,7 @@ static void *host_ffmovie_open(void *user, const OpenBGI_MovieFile_t *file, cons
     (void)user;
     host_log_printf("FFmpeg movie open: path='%s' target=%dx%d audio=%d",
                     path ? path : "(null)", w, h, audio);
+    s_ffmovie_take_logged = 0;
     void *m = OpenBGI_FfMovieOpen(file, w, h, audio, info);
     host_log_printf("FFmpeg movie open -> %p", m);
     return m;
@@ -4467,9 +4468,17 @@ static int32_t host_ffmovie_frames(void *user, void *movie, int *ended) {{
     return OpenBGI_FfMovieFrames(movie, ended);
 }}
 
+static int s_ffmovie_take_logged = 0;
+
 static int host_ffmovie_take(void *user, void *movie, int32_t index, uint8_t *out) {{
     (void)user;
-    return OpenBGI_FfMovieTake(movie, index, out);
+    int rc = OpenBGI_FfMovieTake(movie, index, out);
+    if (!s_ffmovie_take_logged) {{
+        s_ffmovie_take_logged = 1;
+        host_log_printf("FFmpeg movie first take: movie=%p idx=%d rc=%d out=%p",
+                        movie, (int)index, rc, (const void *)out);
+    }}
+    return rc;
 }}
 
 static int host_ffmovie_samples(void *user, void *movie, int16_t *out, int frames, int *ended) {{

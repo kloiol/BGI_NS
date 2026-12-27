@@ -989,6 +989,10 @@ static int run_game_session(SDL_Renderer *ren,
 
                 rf = OpenBGI_RunFrame(host->engine, frame);
                 if (frame_num < 5 || rf != OPENBGI_RUNNING || frame->expose != last_expose) {
+                    if (frame->expose != last_expose) {
+                        dirty_count = -1;
+                        edge_dirty = 1;
+                    }
                     last_expose = frame->expose;
                     host_log_printf(
                         "Frame %llu: rc=%d pixels=%p %dx%d bpp=%d pitch=%d changes=%d expose=%d presented=%d idleMs=%d",
@@ -1151,8 +1155,9 @@ static int run_game_session(SDL_Renderer *ren,
             }
             SDL_RenderClear(ren);
 
+            int show_picture = (frame->expose == OPENBGI_EXPOSE_PICTURE || frame->expose == 2);
             if (has_sidebars && settings->sidebar_mode == SIDEBAR_MODE_BLUR &&
-                blur_has_data && frame->expose == OPENBGI_EXPOSE_PICTURE) {
+                blur_has_data && show_picture) {
                 SDL_Texture *btex = gpu_blur_ok ? blur_rt_a : blur_cpu_tex;
                 if (btex) {
                     /* Draw only the left and right pillarbox strips to avoid full-screen overdraw */
@@ -1167,7 +1172,7 @@ static int run_game_session(SDL_Renderer *ren,
                 }
             }
 
-            if (fb_tex && frame->expose == OPENBGI_EXPOSE_PICTURE) {
+            if (fb_tex && show_picture) {
                 SDL_RenderCopy(ren, fb_tex, NULL, &game_dst);
             }
 
