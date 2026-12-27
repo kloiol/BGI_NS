@@ -46,6 +46,13 @@ typedef enum AlbumSource {
     ALBUM_SRC_SWITCH = 2
 } AlbumSource;
 
+typedef enum WtSource {
+    WT_SRC_NOOKGAMING = 0,
+    WT_SRC_WEB        = 1,
+    WT_SRC_CUSTOM     = 2,
+    WT_SRC_LOCAL      = 3
+} WtSource;
+
 typedef struct LibraryVndbResult {
     char id[24];
     char title[256];
@@ -86,6 +93,7 @@ static char g_shots_dir[640];
 static char g_lib_path[704];
 static char g_token_path[704];
 static char g_album_index_path[704];
+static char g_switch_album_root[512] = "sdmc:/Nintendo/Album";
 
 static LibraryEntry g_entries[LIBRARY_MAX_ENTRIES];
 static int g_entry_count = 0;
@@ -166,6 +174,16 @@ static const char *status_name(int st) {
         case LIBRARY_STATUS_STALLED:  return "STALLED";
         case LIBRARY_STATUS_DROPPED:  return "DROPPED";
         default:                      return "NONE";
+    }
+}
+
+static const char *wt_source_btn_label(WtSource src) {
+    switch (src) {
+        case WT_SRC_NOOKGAMING: return "SRC: NOOKGAMING";
+        case WT_SRC_WEB:        return "SRC: WEB/STEAM";
+        case WT_SRC_CUSTOM:     return "SRC: CUSTOM URL";
+        case WT_SRC_LOCAL:      return "SRC: LOCAL TXT";
+        default:                return "SRC: NOOKGAMING";
     }
 }
 
@@ -263,7 +281,12 @@ static void library_load_db(void) {
         if (nc > 4 && strcmp(cols[4], "-") != 0) copy_str(e->vndb_id, sizeof(e->vndb_id), cols[4]);
         if (nc > 5 && strcmp(cols[5], "-") != 0) copy_str(e->vndb_title, sizeof(e->vndb_title), cols[5]);
         if (nc > 6) e->vndb_length_min = atoi(cols[6]);
-        if (nc > 7) e->vndb_rating_x10 = atoi(cols[7]);
+        if (nc > 7) {
+            e->vndb_rating_x10 = atoi(cols[7]);
+            if (e->vndb_rating_x10 > 0 && e->vndb_rating_x10 <= 10) {
+                e->vndb_rating_x10 *= 10;
+            }
+        }
         if (nc > 8) e->user_status = atoi(cols[8]);
         if (nc > 9 && strcmp(cols[9], "-") != 0) copy_str(e->walkthrough_url, sizeof(e->walkthrough_url), cols[9]);
     }
@@ -345,6 +368,83 @@ static int has_img_ext_simple(const char *name) {
  * Scan today's (and yesterday's) Album folder for any captures taken during the
  * active VN session and link them to this game automatically.
  */
+static int dir_exists_local(const char *path) {
+    struct stat st;
+    return (path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+
+static void detect_switch_album_root(char *out, size_t cap) {
+    copy_str(out, cap, "sdmc:/Nintendo/Album");
+
+    /* 1. Check Atmosphere emuMMC config (sdmc:/emuMMC/emummc.ini) */
+    FILE *fp = fopen("sdmc:/emuMMC/emummc.ini", "rb");
+    if (fp) {
+        int enabled = 0;
+        char npath[384] = "";
+        char line[512];
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '#' || *p == ';' || *p == '[') continue;
+            size_t len = strlen(p);
+            while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == '\n' || p[len - 1] == ' ' || p[len - 1] == '\t')) {
+                p[--len] = '\0';
+            }
+            char *eq = strchr(p, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char *k = p;
+            char *v = eq + 1;
+            size_t kl = strlen(k);
+            while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = '\0';
+            while (*v == ' ' || *v == '\t') v++;
+            if (strcmp(k, "enabled") == 0) {
+                enabled = atoi(v);
+            } else if (strcmp(k, "nintendo_path") == 0 && v[0]) {
+                copy_str(npath, sizeof(npath), v);
+            }
+        }
+        fclose(fp);
+        if (enabled && npath[0]) {
+            const char *rel = npath;
+            while (*rel == '/') rel++;
+            char cand[512];
+            if (strncmp(rel, "sdmc:", 5) == 0) {
+                snprintf(cand, sizeof(cand), "%s/Album", rel);
+            } else {
+                snprintf(cand, sizeof(cand), "sdmc:/%s/Album", rel);
+            }
+            if (dir_exists_local(cand)) {
+                copy_str(out, cap, cand);
+                host_log_printf("Library detected emuMMC Album via emummc.ini: '%s'", out);
+                return;
+            }
+        }
+    }
+
+    /* 2. Probe sdmc:/emuMMC/<slot>/Nintendo/Album if emummc.ini didn't resolve */
+    DIR *ed = opendir("sdmc:/emuMMC");
+    if (ed) {
+        struct dirent *ent;
+        while ((ent = readdir(ed)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            char cand[512];
+            snprintf(cand, sizeof(cand), "sdmc:/emuMMC/%s/Nintendo/Album", ent->d_name);
+            if (dir_exists_local(cand)) {
+                copy_str(out, cap, cand);
+                closedir(ed);
+                host_log_printf("Library detected emuMMC Album via scan: '%s'", out);
+                return;
+            }
+        }
+        closedir(ed);
+    }
+
+    /* 3. Fall back to sysMMC sdmc:/Nintendo/Album */
+    host_log_printf("Library using default Switch Album root: '%s' (exists=%d)",
+                    out, dir_exists_local(out));
+}
+
 static void library_index_session_captures(void) {
     if (!g_lib_ready || !g_album_links || g_sess_idx < 0 || g_sess_idx >= g_entry_count) return;
     const char *game_key = g_entries[g_sess_idx].game_key;
@@ -356,7 +456,7 @@ static void library_index_session_captures(void) {
         struct tm tm_d;
         if (localtime_r(&days[d_i], &tm_d) == NULL) continue;
         char day_dir[128];
-        snprintf(day_dir, sizeof(day_dir), "sdmc:/Nintendo/Album/%04d/%02d/%02d",
+        snprintf(day_dir, sizeof(day_dir), "%s/%04d/%02d/%02d", g_switch_album_root,
                  tm_d.tm_year + 1900, tm_d.tm_mon + 1, tm_d.tm_mday);
         DIR *dir = opendir(day_dir);
         if (!dir) continue;
@@ -404,6 +504,7 @@ void host_library_init(const char *nro_dir) {
     g_lib_ready = 1;
     library_load_db();
     album_index_load();
+    detect_switch_album_root(g_switch_album_root, sizeof(g_switch_album_root));
     host_log_printf("Library initialized: %d tracked VN(s) from '%s'", g_entry_count, g_lib_path);
 }
 
@@ -725,11 +826,12 @@ static int album_scan(AlbumSource src, const char *game_key, AlbumItem *items, i
             album_scan_dir_rec(g_shots_dir, 0, 1, items, &count, max_items);
         }
     } else {
-        album_scan_dir_rec("sdmc:/Nintendo/Album", 0, 0, items, &count, max_items);
+        album_scan_dir_rec(g_switch_album_root, 0, 0, items, &count, max_items);
     }
     if (count > 1) {
         qsort(items, (size_t)count, sizeof(AlbumItem), cmp_album_desc);
     }
+    host_log_printf("Album scan src=%s root='%s' -> %d item(s)", album_source_name(src), g_switch_album_root, count);
     return count;
 }
 
@@ -1037,7 +1139,7 @@ static int library_vndb_search(const char *query,
             json_extract_str(o1, o2, "title", r.title, sizeof(r.title))) {
             int lmin = 0, rat = 0;
             if (json_extract_int(o1, o2, "length_minutes", &lmin)) r.length_min = lmin;
-            if (json_extract_int(o1, o2, "rating", &rat)) r.rating_x10 = (rat + 5) / 10;
+            if (json_extract_int(o1, o2, "rating", &rat)) r.rating_x10 = rat;
             out[count++] = r;
         }
         p = o2 + 1;
@@ -1228,12 +1330,64 @@ static void decode_html_entities(char *s) {
     *w = '\0';
 }
 
-static int parse_nookgaming_html_to_file(const char *html, const char *out_path) {
-    const char *start = strstr(html, "entry-content");
+static void normalize_utf8_ascii(char *s) {
+    unsigned char *r = (unsigned char *)s;
+    unsigned char *w = (unsigned char *)s;
+    while (*r) {
+        if (r[0] == 0xE2 && r[1] == 0x80) {
+            if (r[2] == 0x98 || r[2] == 0x99) { *w++ = '\''; r += 3; continue; }
+            if (r[2] == 0x9C || r[2] == 0x9D) { *w++ = '"';  r += 3; continue; }
+            if (r[2] == 0x93 || r[2] == 0x94) { *w++ = '-';  r += 3; continue; }
+            if (r[2] == 0xA6) { *w++ = '.'; *w++ = '.'; *w++ = '.'; r += 3; continue; }
+            if (r[2] == 0xA2) { *w++ = '-'; r += 3; continue; }
+        }
+        if (r[0] == 0xC2 && r[1] == 0xA0) { *w++ = ' '; r += 2; continue; }
+        if (*r >= 32 && *r < 127) {
+            *w++ = *r++;
+        } else if (*r == '\n') {
+            *w++ = *r++;
+        } else {
+            r++;
+        }
+    }
+    *w = '\0';
+}
+
+static int ci_starts_with(const char *s, const char *prefix) {
+    while (*prefix) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return 0;
+        s++;
+        prefix++;
+    }
+    return 1;
+}
+
+static const char *ci_strstr(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return hay;
+    for (const char *p = hay; *p; ++p) {
+        if (tolower((unsigned char)*p) == tolower((unsigned char)*needle)) {
+            if (ci_starts_with(p, needle)) return p;
+        }
+    }
+    return NULL;
+}
+
+/* General HTML walkthrough parser (supports NookGaming, Steam Guides, Fuwanovel, generic pages) */
+static int parse_guide_html_to_file(const char *html, const char *out_path) {
+    if (!html || !out_path) return 0;
+    const char *start = strstr(html, "guide subSections");
+    if (!start) start = strstr(html, "entry-content");
+    if (!start) start = strstr(html, "post-content");
+    if (!start) start = strstr(html, "ipsComment_content");
     if (!start) start = strstr(html, "<article");
+    if (!start) start = strstr(html, "<main");
+    if (!start) start = strstr(html, "<body");
     if (!start) start = html;
+
     const char *end = strstr(start, "sharedaddy");
+    if (!end) end = strstr(start, "guideComments");
     if (!end) end = strstr(start, "</article>");
+    if (!end) end = strstr(start, "</main>");
     if (!end) end = start + strlen(start);
 
     FILE *fp = fopen(out_path, "wb");
@@ -1243,29 +1397,67 @@ static int parse_nookgaming_html_to_file(const char *html, const char *out_path)
     const char *p = start;
     while (p < end && written < WT_MAX_LINES) {
         if (*p == '<') {
-            int is_hdr = 0, is_item = 0;
-            if ((p[1] == 'h' || p[1] == 'H') && (p[2] >= '2' && p[2] <= '4')) is_hdr = 1;
-            else if ((p[1] == 'l' || p[1] == 'L') && (p[2] == 'i' || p[2] == 'I') && (p[3] == '>' || p[3] == ' ')) is_item = 1;
-            else if ((p[1] == 'p' || p[1] == 'P') && (p[2] == '>' || p[2] == ' ')) is_item = 1;
+            /* Skip <script>, <style>, <nav>, <header>, <footer>, <svg> blocks completely */
+            if (ci_starts_with(p, "<script")) {
+                const char *cl = ci_strstr(p, "</script>");
+                p = cl ? cl + 9 : end;
+                continue;
+            }
+            if (ci_starts_with(p, "<style")) {
+                const char *cl = ci_strstr(p, "</style>");
+                p = cl ? cl + 8 : end;
+                continue;
+            }
+            if (ci_starts_with(p, "<nav")) {
+                const char *cl = ci_strstr(p, "</nav>");
+                p = cl ? cl + 6 : end;
+                continue;
+            }
+            if (ci_starts_with(p, "<svg")) {
+                const char *cl = ci_strstr(p, "</svg>");
+                p = cl ? cl + 6 : end;
+                continue;
+            }
 
+            int is_hdr = 0, is_item = 0;
             const char *gt = strchr(p, '>');
             if (!gt || gt >= end) break;
+
+            if ((p[1] == 'h' || p[1] == 'H') && (p[2] >= '1' && p[2] <= '4')) {
+                is_hdr = 1;
+            } else if ((p[1] == 'l' || p[1] == 'L') && (p[2] == 'i' || p[2] == 'I') &&
+                       (p[3] == '>' || p[3] == ' ')) {
+                is_item = 1;
+            } else if ((p[1] == 'p' || p[1] == 'P') && (p[2] == '>' || p[2] == ' ')) {
+                is_item = 1;
+            } else if (ci_starts_with(p, "<div")) {
+                /* Steam Guides use <div class="subSectionTitle"> and <div class="subSectionDesc"> */
+                size_t tlen = (size_t)(gt - p);
+                if (tlen < 256) {
+                    char tag[256];
+                    memcpy(tag, p, tlen);
+                    tag[tlen] = '\0';
+                    if (strstr(tag, "subSectionTitle")) is_hdr = 1;
+                    else if (strstr(tag, "subSectionDesc")) is_item = 1;
+                }
+            }
+
             p = gt + 1;
             if (!is_hdr && !is_item) continue;
 
-            char buf[512];
+            char buf[2048];
             size_t j = 0;
             bool in_tag = false;
-            while (p < end && j + 1 < sizeof(buf)) {
+            while (p < end && j + 2 < sizeof(buf)) {
                 if (*p == '<') {
                     if (p[1] == '/' &&
-                        ((is_hdr && (p[2] == 'h' || p[2] == 'H')) ||
-                         (is_item && (p[2] == 'l' || p[2] == 'L' || p[2] == 'p' || p[2] == 'P')))) {
+                        ((is_hdr && (p[2] == 'h' || p[2] == 'H' || ci_starts_with(p, "</div>"))) ||
+                         (is_item && (p[2] == 'l' || p[2] == 'L' || p[2] == 'p' || p[2] == 'P' || ci_starts_with(p, "</div>"))))) {
                         const char *cl = strchr(p, '>');
                         p = cl ? cl + 1 : end;
                         break;
                     }
-                    if (strncmp(p, "<br", 3) == 0) {
+                    if (ci_starts_with(p, "<br")) {
                         buf[j++] = '\n';
                     }
                     in_tag = true;
@@ -1274,12 +1466,13 @@ static int parse_nookgaming_html_to_file(const char *html, const char *out_path)
                 } else if (!in_tag) {
                     unsigned char c = (unsigned char)*p;
                     if (c == '\r' || c == '\t') c = ' ';
-                    if (c >= 32 || c == '\n') buf[j++] = (char)c;
+                    buf[j++] = (char)c;
                 }
                 p++;
             }
             buf[j] = '\0';
             decode_html_entities(buf);
+            normalize_utf8_ascii(buf);
 
             char *line = buf;
             while (line && *line && written < WT_MAX_LINES) {
@@ -1306,6 +1499,89 @@ static int parse_nookgaming_html_to_file(const char *html, const char *out_path)
     return written;
 }
 
+static void url_decode_inplace(char *s) {
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
+            char hx[3] = { r[1], r[2], '\0' };
+            *w++ = (char)strtol(hx, NULL, 16);
+            r += 3;
+        } else if (*r == '+') {
+            *w++ = ' ';
+            r++;
+        } else {
+            *w++ = *r++;
+        }
+    }
+    *w = '\0';
+}
+
+/* Unescape JSON string value starting right after the opening quote */
+static char *json_dup_unescaped_str(const char *p) {
+    if (!p) return NULL;
+    size_t cap = 4096, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    while (*p && *p != '"') {
+        if (len + 8 >= cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(out, cap);
+            if (!nb) { free(out); return NULL; }
+            out = nb;
+        }
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') out[len++] = '\n';
+            else if (*p == 'r') out[len++] = '\r';
+            else if (*p == 't') out[len++] = ' ';
+            else if (*p == 'u' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
+                     isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
+                char hx[5] = { p[1], p[2], p[3], p[4], '\0' };
+                long cp = strtol(hx, NULL, 16);
+                if (cp >= 32 && cp < 127) out[len++] = (char)cp;
+                else if (cp == 0x2018 || cp == 0x2019) out[len++] = '\'';
+                else if (cp == 0x201C || cp == 0x201D) out[len++] = '"';
+                else if (cp == 0x2013 || cp == 0x2014) out[len++] = '-';
+                p += 4;
+            } else {
+                out[len++] = *p;
+            }
+            p++;
+        } else {
+            out[len++] = *p++;
+        }
+    }
+    out[len] = '\0';
+    return out;
+}
+
+static int library_fetch_url_guide(const char *url,
+                                   const char *cache_path,
+                                   char *url_out,
+                                   size_t url_cap,
+                                   char *msg_out,
+                                   size_t msg_cap) {
+    char *html = NULL;
+    long code = 0;
+    if (!library_http_request(url, "GET", NULL, NULL, &html, &code, msg_out, msg_cap)) {
+        return 0;
+    }
+    if (code < 200 || code >= 300 || !html) {
+        free(html);
+        snprintf(msg_out, msg_cap, "GUIDE FETCH HTTP %ld", code);
+        return 0;
+    }
+    int lines = parse_guide_html_to_file(html, cache_path);
+    free(html);
+    if (lines <= 0) {
+        snprintf(msg_out, msg_cap, "NO GUIDE TEXT FOUND ON PAGE");
+        return 0;
+    }
+    if (url_out && url_cap > 0) copy_str(url_out, url_cap, url);
+    snprintf(msg_out, msg_cap, "LOADED %d LINES!", lines);
+    return lines;
+}
+
 static int library_fetch_nookgaming(const char *search_title,
                                     const char *cache_path,
                                     char *url_out,
@@ -1314,17 +1590,45 @@ static int library_fetch_nookgaming(const char *search_title,
                                     size_t msg_cap) {
     char qenc[256];
     url_encode_query(search_title, qenc, sizeof(qenc));
+
+    /* 1. Try WordPress REST API first (clean article HTML without nav/sidebar clutter) */
+    char api_url[512];
+    snprintf(api_url, sizeof(api_url),
+             "https://www.nookgaming.com/wp-json/wp/v2/posts?search=%s+walkthrough&per_page=5",
+             qenc);
+    char *json = NULL;
+    long code = 0;
+    if (library_http_request(api_url, "GET", NULL, NULL, &json, &code, msg_out, msg_cap) &&
+        code >= 200 && code < 300 && json && json[0] == '[') {
+        const char *cp = strstr(json, "\"content\"");
+        if (cp) cp = strstr(cp, "\"rendered\"");
+        if (cp) cp = strchr(cp + 10, '"');
+        if (cp) {
+            char *article_html = json_dup_unescaped_str(cp + 1);
+            if (article_html) {
+                int lines = parse_guide_html_to_file(article_html, cache_path);
+                free(article_html);
+                if (lines > 0) {
+                    if (url_out && url_cap > 0) copy_str(url_out, url_cap, api_url);
+                    free(json);
+                    snprintf(msg_out, msg_cap, "FETCHED %d LINES FROM NOOKGAMING!", lines);
+                    return lines;
+                }
+            }
+        }
+    }
+    free(json);
+
+    /* 2. Fallback: NookGaming HTML search */
     char search_url[512];
     snprintf(search_url, sizeof(search_url), "https://www.nookgaming.com/?s=%s+walkthrough", qenc);
-
     char *html = NULL;
-    long code = 0;
     if (!library_http_request(search_url, "GET", NULL, NULL, &html, &code, msg_out, msg_cap)) {
         return 0;
     }
     if (code < 200 || code >= 300 || !html) {
         free(html);
-        snprintf(msg_out, msg_cap, "NOOKGAMING SEARCH HTTP %ld", code);
+        snprintf(msg_out, msg_cap, "NOOKGAMING HTTP %ld", code);
         return 0;
     }
 
@@ -1334,11 +1638,11 @@ static int library_fetch_nookgaming(const char *search_title,
         const char *q = p;
         while (*q && *q != '"' && *q != '\'' && *q != '<' && *q != ' ') q++;
         size_t ulen = (size_t)(q - p);
-        if (ulen > 32 && ulen < sizeof(found_url)) {
+        if (ulen > 36 && ulen < sizeof(found_url)) {
             char cand[384];
             memcpy(cand, p, ulen);
             cand[ulen] = '\0';
-            if ((strstr(cand, "walkthrough") || strstr(cand, "guide")) &&
+            if ((strstr(cand, "-walkthrough") || strstr(cand, "-guide")) &&
                 !strstr(cand, "/tag/") && !strstr(cand, "/category/") && !strstr(cand, "?s=")) {
                 copy_str(found_url, sizeof(found_url), cand);
                 break;
@@ -1349,29 +1653,70 @@ static int library_fetch_nookgaming(const char *search_title,
     free(html);
 
     if (!found_url[0]) {
-        snprintf(msg_out, msg_cap, "NO GUIDE ON NOOKGAMING FOR '%s'", search_title);
+        snprintf(msg_out, msg_cap, "NOT ON NOOKGAMING - TRY SRC: WEB/STEAM");
+        return 0;
+    }
+    return library_fetch_url_guide(found_url, cache_path, url_out, url_cap, msg_out, msg_cap);
+}
+
+static int library_fetch_web_guide(const char *search_title,
+                                   const char *cache_path,
+                                   char *url_out,
+                                   size_t url_cap,
+                                   char *msg_out,
+                                   size_t msg_cap) {
+    char qenc[256];
+    url_encode_query(search_title, qenc, sizeof(qenc));
+    char search_url[512];
+    snprintf(search_url, sizeof(search_url),
+             "https://html.duckduckgo.com/html/?q=%s+walkthrough+guide", qenc);
+
+    char *html = NULL;
+    long code = 0;
+    if (!library_http_request(search_url, "GET", NULL, NULL, &html, &code, msg_out, msg_cap)) {
+        return 0;
+    }
+    if (code < 200 || code >= 300 || !html) {
+        free(html);
+        snprintf(msg_out, msg_cap, "WEB SEARCH HTTP %ld", code);
         return 0;
     }
 
-    char *guide_html = NULL;
-    if (!library_http_request(found_url, "GET", NULL, NULL, &guide_html, &code, msg_out, msg_cap)) {
-        return 0;
+    char best_url[384] = "";
+    char fallback_url[384] = "";
+    const char *p = html;
+    while ((p = strstr(p, "uddg=")) != NULL) {
+        p += 5;
+        const char *q = p;
+        while (*q && *q != '&' && *q != '"' && *q != '\'' && *q != '<') q++;
+        size_t ulen = (size_t)(q - p);
+        if (ulen > 10 && ulen < sizeof(best_url)) {
+            char cand[384];
+            memcpy(cand, p, ulen);
+            cand[ulen] = '\0';
+            url_decode_inplace(cand);
+            if (strncmp(cand, "https://", 8) == 0 || strncmp(cand, "http://", 7) == 0) {
+                if (strstr(cand, "steamcommunity.com/sharedfiles") ||
+                    strstr(cand, "fuwanovel.moe") ||
+                    strstr(cand, "nookgaming.com")) {
+                    copy_str(best_url, sizeof(best_url), cand);
+                    break;
+                }
+                if (!fallback_url[0] && !strstr(cand, "duckduckgo.com") && !strstr(cand, "youtube.com")) {
+                    copy_str(fallback_url, sizeof(fallback_url), cand);
+                }
+            }
+        }
+        p = q;
     }
-    if (code < 200 || code >= 300 || !guide_html) {
-        free(guide_html);
-        snprintf(msg_out, msg_cap, "GUIDE FETCH HTTP %ld", code);
-        return 0;
-    }
+    free(html);
 
-    int lines = parse_nookgaming_html_to_file(guide_html, cache_path);
-    free(guide_html);
-    if (lines <= 0) {
-        snprintf(msg_out, msg_cap, "FAILED TO PARSE GUIDE HTML");
+    const char *pick = best_url[0] ? best_url : fallback_url;
+    if (!pick[0]) {
+        snprintf(msg_out, msg_cap, "NO WEB WALKTHROUGH FOUND - TRY CUSTOM URL");
         return 0;
     }
-    if (url_out && url_cap > 0) copy_str(url_out, url_cap, found_url);
-    snprintf(msg_out, msg_cap, "FETCHED %d LINES FROM NOOKGAMING!", lines);
-    return lines;
+    return library_fetch_url_guide(pick, cache_path, url_out, url_cap, msg_out, msg_cap);
 }
 #endif /* HAVE_LIBCURL */
 
@@ -1423,6 +1768,7 @@ void host_library_run_overlay(SDL_Renderer *ren,
     int wt_sel = 0;
     int wt_scroll = 0;
     int show_spoilers = 0;
+    WtSource wt_src = WT_SRC_NOOKGAMING;
     char wt_source[64] = "NONE";
 
     char user_txt[768], cache_txt[768], chk_path[768];
@@ -1470,24 +1816,25 @@ void host_library_run_overlay(SDL_Renderer *ren,
     const SDL_Rect btn_close     = { 1092, 20, 140, 48 };
 
     /* Walkthrough bottom buttons */
-    const SDL_Rect btn_wt_tick  = {  48, 644, 180, 52 };
-    const SDL_Rect btn_wt_fetch = { 242, 644, 240, 52 };
-    const SDL_Rect btn_wt_spoil = { 496, 644, 220, 52 };
-    const SDL_Rect btn_wt_pgup  = { 730, 644, 110, 52 };
-    const SDL_Rect btn_wt_pgdn  = { 852, 644, 110, 52 };
+    const SDL_Rect btn_wt_tick  = {   48, 644, 148, 52 };
+    const SDL_Rect btn_wt_fetch = {  208, 644, 176, 52 };
+    const SDL_Rect btn_wt_src   = {  396, 644, 272, 52 };
+    const SDL_Rect btn_wt_spoil = {  680, 644, 224, 52 };
+    const SDL_Rect btn_wt_pgup  = {  916, 644, 152, 52 };
+    const SDL_Rect btn_wt_pgdn  = { 1080, 644, 152, 52 };
 
-    /* VNDB tab buttons */
-    const SDL_Rect btn_vndb_auto   = {  48, 304, 250, 52 };
-    const SDL_Rect btn_vndb_kbd    = { 314, 304, 270, 52 };
-    const SDL_Rect btn_vndb_status = { 600, 304, 260, 52 };
-    const SDL_Rect btn_vndb_sync   = { 876, 304, 260, 52 };
+    /* VNDB tab buttons (generous width for 16px/char scale-2 font) */
+    const SDL_Rect btn_vndb_auto   = {  48, 304, 280, 52 };
+    const SDL_Rect btn_vndb_kbd    = { 344, 304, 280, 52 };
+    const SDL_Rect btn_vndb_status = { 640, 304, 280, 52 };
+    const SDL_Rect btn_vndb_sync   = { 936, 304, 296, 52 };
 
     /* Album bottom buttons */
-    const SDL_Rect btn_alb_view = {  48, 644, 180, 52 };
-    const SDL_Rect btn_alb_src  = { 242, 644, 270, 52 };
-    const SDL_Rect btn_alb_del  = { 526, 644, 180, 52 };
-    const SDL_Rect btn_alb_prev = { 720, 644, 116, 52 };
-    const SDL_Rect btn_alb_next = { 848, 644, 116, 52 };
+    const SDL_Rect btn_alb_view = {  48, 644, 168, 52 };
+    const SDL_Rect btn_alb_src  = { 228, 644, 296, 52 };
+    const SDL_Rect btn_alb_del  = { 536, 644, 196, 52 };
+    const SDL_Rect btn_alb_prev = { 744, 644, 156, 52 };
+    const SDL_Rect btn_alb_next = { 912, 644, 156, 52 };
 
     const int alb_x0 = 48;
     const int alb_y0 = 128;
@@ -1497,6 +1844,7 @@ void host_library_run_overlay(SDL_Renderer *ren,
     const int alb_gy = 18;
 
     bool done = false;
+    bool zr_was_down = false;
     uint64_t last_stick = 0;
 
     while (appletMainLoop() && !done) {
@@ -1612,22 +1960,57 @@ void host_library_run_overlay(SDL_Renderer *ren,
                         show_spoilers = !show_spoilers;
                     } else if (b == SDL_CONTROLLER_BUTTON_Y) {
                         /* Switch X fetches online */
+                        if (wt_src == WT_SRC_LOCAL) {
+                            if (wt) {
+                                wt_count = wt_load_file(user_txt, wt, WT_MAX_LINES);
+                                if (wt_count > 0) {
+                                    wt_load_checks(chk_path, wt, wt_count);
+                                    wt_sel = 0; wt_scroll = 0;
+                                    copy_str(wt_source, sizeof(wt_source), "LOCAL (.txt)");
+                                    snprintf(status_msg, sizeof(status_msg), "LOADED %d LINES FROM LOCAL .TXT", wt_count);
+                                } else {
+                                    snprintf(status_msg, sizeof(status_msg), "NO FILE AT walkthroughs/%s.txt", game_key);
+                                }
+                            }
+                        } else {
 #ifdef HAVE_LIBCURL
-                        const char *q = entry->vndb_title[0] ? entry->vndb_title : game_key;
-                        int n = library_fetch_nookgaming(q, cache_txt,
-                                                         entry->walkthrough_url, sizeof(entry->walkthrough_url),
-                                                         status_msg, sizeof(status_msg));
-                        if (n > 0 && wt) {
-                            wt_count = wt_load_file(cache_txt, wt, WT_MAX_LINES);
-                            wt_load_checks(chk_path, wt, wt_count);
-                            wt_sel = 0;
-                            wt_scroll = 0;
-                            copy_str(wt_source, sizeof(wt_source), "NOOKGAMING");
-                            library_save_db();
-                        }
+                            const char *q = entry->vndb_title[0] ? entry->vndb_title : game_key;
+                            int n = 0;
+                            if (wt_src == WT_SRC_NOOKGAMING) {
+                                n = library_fetch_nookgaming(q, cache_txt,
+                                                             entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                             status_msg, sizeof(status_msg));
+                            } else if (wt_src == WT_SRC_WEB) {
+                                n = library_fetch_web_guide(q, cache_txt,
+                                                            entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                            status_msg, sizeof(status_msg));
+                            } else if (wt_src == WT_SRC_CUSTOM) {
+                                char qbuf[256] = "";
+                                const char *init_q = entry->walkthrough_url[0] ? entry->walkthrough_url : q;
+                                if (library_swkbd_prompt("Enter guide URL or search title", init_q, qbuf, sizeof(qbuf))) {
+                                    if (strncmp(qbuf, "http://", 7) == 0 || strncmp(qbuf, "https://", 8) == 0) {
+                                        n = library_fetch_url_guide(qbuf, cache_txt,
+                                                                    entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                                    status_msg, sizeof(status_msg));
+                                    } else {
+                                        n = library_fetch_web_guide(qbuf, cache_txt,
+                                                                    entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                                    status_msg, sizeof(status_msg));
+                                    }
+                                }
+                            }
+                            if (n > 0 && wt) {
+                                wt_count = wt_load_file(cache_txt, wt, WT_MAX_LINES);
+                                wt_load_checks(chk_path, wt, wt_count);
+                                wt_sel = 0;
+                                wt_scroll = 0;
+                                copy_str(wt_source, sizeof(wt_source), wt_source_btn_label(wt_src) + 5);
+                                library_save_db();
+                            }
 #else
-                        snprintf(status_msg, sizeof(status_msg), "BUILT WITHOUT LIBCURL");
+                            snprintf(status_msg, sizeof(status_msg), "BUILT WITHOUT LIBCURL");
 #endif
+                        }
                     }
                 } else if (tab == 1) {
                     /* VNDB & Stats tab */
@@ -1727,6 +2110,9 @@ void host_library_run_overlay(SDL_Renderer *ren,
                     if (host_ui_point_in_rect(tx, ty, btn_wt_tick) && wt && wt_count > 0 && wt[wt_sel].is_checkable) {
                         wt[wt_sel].checked = !wt[wt_sel].checked;
                         wt_save_checks(chk_path, wt, wt_count);
+                    } else if (host_ui_point_in_rect(tx, ty, btn_wt_src)) {
+                        wt_src = (WtSource)((wt_src + 1) % 4);
+                        snprintf(status_msg, sizeof(status_msg), "WALKTHROUGH %s (PRESS X TO FETCH)", wt_source_btn_label(wt_src));
                     } else if (host_ui_point_in_rect(tx, ty, btn_wt_spoil)) {
                         show_spoilers = !show_spoilers;
                     } else if (host_ui_point_in_rect(tx, ty, btn_wt_pgup) && wt_count > 0) {
@@ -1738,22 +2124,57 @@ void host_library_run_overlay(SDL_Renderer *ren,
                         if (wt_sel >= wt_count) wt_sel = wt_count - 1;
                         if (wt_sel >= wt_scroll + wt_visible) wt_scroll = wt_sel - wt_visible + 1;
                     } else if (host_ui_point_in_rect(tx, ty, btn_wt_fetch)) {
+                        if (wt_src == WT_SRC_LOCAL) {
+                            if (wt) {
+                                wt_count = wt_load_file(user_txt, wt, WT_MAX_LINES);
+                                if (wt_count > 0) {
+                                    wt_load_checks(chk_path, wt, wt_count);
+                                    wt_sel = 0; wt_scroll = 0;
+                                    copy_str(wt_source, sizeof(wt_source), "LOCAL (.txt)");
+                                    snprintf(status_msg, sizeof(status_msg), "LOADED %d LINES FROM LOCAL .TXT", wt_count);
+                                } else {
+                                    snprintf(status_msg, sizeof(status_msg), "NO FILE AT walkthroughs/%s.txt", game_key);
+                                }
+                            }
+                        } else {
 #ifdef HAVE_LIBCURL
-                        const char *q = entry->vndb_title[0] ? entry->vndb_title : game_key;
-                        int n = library_fetch_nookgaming(q, cache_txt,
-                                                         entry->walkthrough_url, sizeof(entry->walkthrough_url),
-                                                         status_msg, sizeof(status_msg));
-                        if (n > 0 && wt) {
-                            wt_count = wt_load_file(cache_txt, wt, WT_MAX_LINES);
-                            wt_load_checks(chk_path, wt, wt_count);
-                            wt_sel = 0;
-                            wt_scroll = 0;
-                            copy_str(wt_source, sizeof(wt_source), "NOOKGAMING");
-                            library_save_db();
-                        }
+                            const char *q = entry->vndb_title[0] ? entry->vndb_title : game_key;
+                            int n = 0;
+                            if (wt_src == WT_SRC_NOOKGAMING) {
+                                n = library_fetch_nookgaming(q, cache_txt,
+                                                             entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                             status_msg, sizeof(status_msg));
+                            } else if (wt_src == WT_SRC_WEB) {
+                                n = library_fetch_web_guide(q, cache_txt,
+                                                            entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                            status_msg, sizeof(status_msg));
+                            } else if (wt_src == WT_SRC_CUSTOM) {
+                                char qbuf[256] = "";
+                                const char *init_q = entry->walkthrough_url[0] ? entry->walkthrough_url : q;
+                                if (library_swkbd_prompt("Enter guide URL or search title", init_q, qbuf, sizeof(qbuf))) {
+                                    if (strncmp(qbuf, "http://", 7) == 0 || strncmp(qbuf, "https://", 8) == 0) {
+                                        n = library_fetch_url_guide(qbuf, cache_txt,
+                                                                    entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                                    status_msg, sizeof(status_msg));
+                                    } else {
+                                        n = library_fetch_web_guide(qbuf, cache_txt,
+                                                                    entry->walkthrough_url, sizeof(entry->walkthrough_url),
+                                                                    status_msg, sizeof(status_msg));
+                                    }
+                                }
+                            }
+                            if (n > 0 && wt) {
+                                wt_count = wt_load_file(cache_txt, wt, WT_MAX_LINES);
+                                wt_load_checks(chk_path, wt, wt_count);
+                                wt_sel = 0;
+                                wt_scroll = 0;
+                                copy_str(wt_source, sizeof(wt_source), wt_source_btn_label(wt_src) + 5);
+                                library_save_db();
+                            }
 #else
-                        snprintf(status_msg, sizeof(status_msg), "BUILT WITHOUT LIBCURL");
+                            snprintf(status_msg, sizeof(status_msg), "BUILT WITHOUT LIBCURL");
 #endif
+                        }
                     } else if (wt && wt_count > 0 && ty >= 124 && ty < 124 + wt_visible * 40) {
                         int r = (ty - 124) / 40;
                         int idx = wt_scroll + r;
@@ -1856,8 +2277,14 @@ void host_library_run_overlay(SDL_Renderer *ren,
             }
         }
 
-        /* Stick navigation */
+        /* Stick navigation + ZR walkthrough source cycle */
         if (pad_io && *pad_io && !album_viewer) {
+            bool zr_now = SDL_GameControllerGetAxis(*pad_io, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16384;
+            if (zr_now && !zr_was_down && tab == 0) {
+                wt_src = (WtSource)((wt_src + 1) % 4);
+                snprintf(status_msg, sizeof(status_msg), "WALKTHROUGH %s (PRESS X TO FETCH)", wt_source_btn_label(wt_src));
+            }
+            zr_was_down = zr_now;
             uint64_t now = SDL_GetTicks64();
             int16_t lx = SDL_GameControllerGetAxis(*pad_io, SDL_CONTROLLER_AXIS_LEFTX);
             int16_t ly = SDL_GameControllerGetAxis(*pad_io, SDL_CONTROLLER_AXIS_LEFTY);
@@ -1931,7 +2358,7 @@ void host_library_run_overlay(SDL_Renderer *ren,
                 host_ui_outline_rect(ren, box, 2, 59, 130, 246, 255);
                 host_ui_draw_text(ren, 84, 178, 3, 240, 246, 255, "NO WALKTHROUGH LOADED YET", 0);
                 host_ui_draw_text(ren, 84, 238, 2, 203, 213, 225,
-                                  "1. PRESS X (OR TAP FETCH ONLINE) TO DOWNLOAD FROM NOOKGAMING.", 0);
+                                  "1. TAP SRC (OR PRESS ZR) TO PICK SOURCE, THEN PRESS X TO FETCH.", 0);
                 host_ui_draw_text(ren, 84, 276, 2, 203, 213, 225,
                                   "   IT CACHES TO SD SO YOU ONLY NEED WI-FI ONCE.", 0);
                 host_ui_draw_text(ren, 84, 328, 2, 203, 213, 225,
@@ -1978,11 +2405,12 @@ void host_library_run_overlay(SDL_Renderer *ren,
             if (status_msg[0]) {
                 host_ui_draw_text(ren, 48, 614, 2, 251, 191, 36, status_msg, 74);
             }
-            host_ui_draw_button(ren, btn_wt_tick,  "A: TICK",         wt_count > 0, 1);
-            host_ui_draw_button(ren, btn_wt_fetch, "X: FETCH ONLINE", 1, 0);
+            host_ui_draw_button(ren, btn_wt_tick,  "A: TICK",  wt_count > 0, 1);
+            host_ui_draw_button(ren, btn_wt_fetch, "X: FETCH", 1, 0);
+            host_ui_draw_button(ren, btn_wt_src,   wt_source_btn_label(wt_src), 1, 0);
             host_ui_draw_button(ren, btn_wt_spoil, show_spoilers ? "Y: HIDE SPOIL" : "Y: SHOW SPOIL", 1, show_spoilers);
-            host_ui_draw_button(ren, btn_wt_pgup,  "L: UP",           wt_scroll > 0, 0);
-            host_ui_draw_button(ren, btn_wt_pgdn,  "R: DN",           wt_scroll + wt_visible < wt_count, 0);
+            host_ui_draw_button(ren, btn_wt_pgup,  "L: UP",    wt_scroll > 0, 0);
+            host_ui_draw_button(ren, btn_wt_pgdn,  "R: DN",    wt_scroll + wt_visible < wt_count, 0);
         } else if (tab == 1) {
             /* VNDB & Reading Stats tab */
             SDL_Rect card = { 48, 108, LIBRARY_W - 96, 180 };
@@ -2021,8 +2449,8 @@ void host_library_run_overlay(SDL_Renderer *ren,
 
             char st_btn[48];
             snprintf(st_btn, sizeof(st_btn), "Y: %s", status_name(entry->user_status));
-            host_ui_draw_button(ren, btn_vndb_auto,   "X: AUTO-LINK VNDB", 1, 1);
-            host_ui_draw_button(ren, btn_vndb_kbd,    "SEARCH (KEYBOARD)", 1, 0);
+            host_ui_draw_button(ren, btn_vndb_auto,   "X: AUTO-LINK",    1, 1);
+            host_ui_draw_button(ren, btn_vndb_kbd,    "KEYBOARD SEARCH", 1, 0);
             host_ui_draw_button(ren, btn_vndb_status, st_btn,              1, 0);
             host_ui_draw_button(ren, btn_vndb_sync,   "SYNC TO VNDB",      entry->vndb_id[0] != '\0', 0);
 
@@ -2067,7 +2495,7 @@ void host_library_run_overlay(SDL_Renderer *ren,
                 host_ui_draw_text(ren, 84, 294, 2, 203, 213, 225,
                                   "2. PRESS Y TO SWITCH BETWEEN THIS GAME, ALL VN SHOTS, AND SWITCH ALBUM.", 0);
                 char sdir_hint[768];
-                snprintf(sdir_hint, sizeof(sdir_hint), "SWITCH ALBUM: sdmc:/Nintendo/Album/");
+                snprintf(sdir_hint, sizeof(sdir_hint), "ALBUM PATH: %s", g_switch_album_root);
                 host_ui_draw_text(ren, 84, 356, 2, 125, 211, 252, sdir_hint, 68);
             } else {
                 uint64_t now_tick = SDL_GetTicks64();

@@ -17,7 +17,7 @@ DATA        := data
 
 APP_TITLE   := OpenBGI Switch
 APP_AUTHOR  := OpenBGI Switch Contributors
-APP_VERSION := 0.43.0
+APP_VERSION := 0.44.0
 APP_ICON    := $(TOPDIR)/icon.jpg
 
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
@@ -33,8 +33,8 @@ CURL_CFLAGS := $(shell $(PKG_CONFIG) --exists libcurl 2>/dev/null && $(PKG_CONFI
 CURL_LIBS   := $(shell $(PKG_CONFIG) --exists libcurl 2>/dev/null && $(PKG_CONFIG) --static --libs libcurl)
 CURL_DEF    := $(shell $(PKG_CONFIG) --exists libcurl 2>/dev/null && echo -DHAVE_LIBCURL=1)
 JPEG_CFLAGS := $(shell $(PKG_CONFIG) --exists libjpeg 2>/dev/null && $(PKG_CONFIG) --cflags libjpeg)
-JPEG_LIBS   := $(shell $(PKG_CONFIG) --exists libjpeg 2>/dev/null && $(PKG_CONFIG) --static --libs libjpeg)
-JPEG_DEF    := $(shell $(PKG_CONFIG) --exists libjpeg 2>/dev/null && echo -DHAVE_LIBJPEG=1)
+JPEG_LIBS   := $(shell if $(PKG_CONFIG) --exists libjpeg 2>/dev/null; then $(PKG_CONFIG) --static --libs libjpeg; elif [ -f "$(PORTLIBS)/include/jpeglib.h" ]; then echo -ljpeg; fi)
+JPEG_DEF    := $(shell if $(PKG_CONFIG) --exists libjpeg 2>/dev/null || [ -f "$(PORTLIBS)/include/jpeglib.h" ]; then echo -DHAVE_LIBJPEG=1; fi)
 
 OPENBGI_LIB := $(TOPDIR)/external/openbgi/bin/linux/libopenbgi-arm64.a
 
